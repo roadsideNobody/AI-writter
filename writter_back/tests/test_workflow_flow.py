@@ -25,7 +25,12 @@ from application.agents.router_agent import _route
 from application.agents.router_agent import router_agent
 from application.agents.outline_generator_node import apply_creation_constraints
 from application.continuity import build_story_bible
-from application.errors import RetryableWorkflowError, WorkflowBusyError
+from application.errors import (
+    RetryableWorkflowError,
+    StructuredOutputInvalidError,
+    WorkflowBusyError,
+    WorkflowCheckpointUnavailableError,
+)
 from application.agents.progress_check_node import progress_check_node
 from application.orchestrator import NovelOrchestrator
 from application.prompts.chapter_outline_prompts import CHAPTER_OUTLINE_SCHEMA
@@ -289,6 +294,8 @@ async def test_router_is_invoked_by_langgraph_with_config_contract():
         "chapter_writer_node",
         "chapter_compaction_node",
         "reflection_node",
+        "creative_decision_node",
+        "creative_postprocess_node",
     ):
         graph.add_node(destination, finish_node)
         graph.add_edge(destination, END)
@@ -730,6 +737,69 @@ async def test_retry_checkpoint_prioritizes_original_failed_node():
 
 
 @pytest.mark.asyncio
+async def test_retry_fact_review_clears_exhausted_fact_budgets():
+    service = orchestrator()
+    service._workflow = SimpleNamespace(
+        aget_state=AsyncMock(return_value=SimpleNamespace(
+            values={
+                "current_chapter_index": 0,
+                "fact_artifact": {"kind": "body", "content": "正文"},
+                "automatic_recovery": {
+                    "chapter": 0,
+                    "attempts": {"事实审校:body": 2, "事实提取:body": 3, "质量审读": 1},
+                },
+            },
+            next=("fact_review_node",),
+            tasks=[SimpleNamespace(
+                name="fact_review_node", error=RuntimeError("事实审核失败")
+            )],
+        )),
+        aupdate_state=AsyncMock(),
+    )
+
+    next_node = await service.prepare_retry_checkpoint(
+        tenant_context(), str(uuid4())
+    )
+
+    assert next_node == "fact_review_node"
+    update = service._workflow.aupdate_state.await_args.args[1]
+    assert update["automatic_recovery"] == {
+        "chapter": 0, "attempts": {"质量审读": 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_explicit_plan_retry_resets_only_validation_attempts():
+    service = orchestrator()
+    generation = {"final_validation_attempts": 2, "chapter_slots": [{"chapter_number": 1}],
+                  "instruction": "修复伏笔引用", "next_volume_index": 1}
+    service._workflow = SimpleNamespace(
+        aget_state=AsyncMock(return_value=SimpleNamespace(
+            values={"plan_generation": generation}, next=("novel_plan_finalize_node",),
+            tasks=[SimpleNamespace(name="novel_plan_finalize_node", error=RuntimeError("校验失败"))],
+        )), aupdate_state=AsyncMock(),
+    )
+    await service.prepare_retry_checkpoint(tenant_context(), str(uuid4()))
+    update = service._workflow.aupdate_state.await_args.args[1]
+    assert update["plan_generation"] == {**generation, "final_validation_attempts": 0}
+    assert generation["final_validation_attempts"] == 2
+    assert update["next_tool"] == "novel_plan_finalize_node"
+
+
+@pytest.mark.asyncio
+async def test_retry_checkpoint_reports_when_no_checkpoint_is_available():
+    service = orchestrator()
+    service._workflow = SimpleNamespace(
+        aget_state=AsyncMock(return_value=SimpleNamespace(
+            values={}, next=(), tasks=[],
+        )),
+    )
+
+    with pytest.raises(WorkflowCheckpointUnavailableError):
+        await service.prepare_retry_checkpoint(tenant_context(), str(uuid4()))
+
+
+@pytest.mark.asyncio
 async def test_retry_attempt_is_visible_in_execution_snapshot():
     service = orchestrator()
     context = tenant_context()
@@ -940,13 +1010,39 @@ def test_provider_524_is_safe_and_retryable():
 
 def test_invalid_structured_output_is_safe_and_retryable():
     payload = _public_error_data(
-        RetryableWorkflowError("private malformed reflection payload")
+        StructuredOutputInvalidError("private malformed reflection payload")
     )
 
     assert payload == {
         "code": "structured_output_invalid",
         "message": "模型返回的审读结果格式不符合要求，请重试当前步骤",
         "retryable": True,
+    }
+    assert "private" not in payload["message"]
+
+
+def test_generic_retryable_error_is_not_reported_as_structured_output():
+    payload = _public_error_data(
+        RetryableWorkflowError("private retryable workflow details")
+    )
+
+    assert payload == {
+        "code": "workflow_retryable",
+        "message": "当前步骤暂时无法继续，请同步创作现场后重试",
+        "retryable": True,
+    }
+    assert "private" not in payload["message"]
+
+
+def test_missing_retry_checkpoint_is_not_retryable():
+    payload = _public_error_data(
+        WorkflowCheckpointUnavailableError("private checkpoint details")
+    )
+
+    assert payload == {
+        "code": "workflow_checkpoint_unavailable",
+        "message": "当前没有可重试的创作现场，请先同步现场",
+        "retryable": False,
     }
     assert "private" not in payload["message"]
 

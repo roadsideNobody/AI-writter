@@ -7,8 +7,25 @@ import {
   summaryValidationErrors, titleCandidates,
 } from './valueHelpers'
 import { qualityScoreOutOfFive } from './presentation'
+import { ReaderComprehensionReview } from './ReaderComprehensionReview'
 
 interface ReviewProps { interrupt: InterruptInfo }
+
+export function GenreStrategyReview({ interrupt }: ReviewProps) {
+  const strategy = proposalPayload(interrupt)
+    || asRecord(interrupt.ai_generated_genre_strategy)
+  if (!strategy) return null
+  const labels = [
+    ['读者承诺', 'reader_promise'], ['剧情引擎', 'plot_engine'],
+    ['行文约束', 'style_constraints'], ['章节要求', 'chapter_requirements'],
+    ['审读维度', 'review_dimensions'], ['禁用解法', 'avoid_solutions'],
+    ['语气方向', 'tone_guidance'], ['原创方向', 'originality_hooks'],
+  ]
+  return <div className="review-surface">
+    <ReviewHeading eyebrow="题材策略" />
+    <ReviewRows rows={labels.map(([label, key]) => [label, strategy[key]])} />
+  </div>
+}
 
 const briefLabels: Array<[string, string]> = [
   ['核心设想', 'core_premise'], ['主角驱动力', 'protagonist_drive'], ['核心冲突', 'core_conflict'],
@@ -24,7 +41,13 @@ export function CreativeBriefReview({ interrupt }: ReviewProps) {
   const direct = proposalFrom(interrupt)?.kind === 'creative_brief' ? payload : undefined
   const brief = asRecord(payload?.creative_brief) || direct || legacy
   if (!brief) return null
-  return <div className="review-surface"><ReviewHeading eyebrow="创作简报" /><ReviewRows rows={briefLabels.map(([label, key]) => [label, brief[key]])} /></div>
+  const material = asRecord(brief.research_material)
+  return <div className="review-surface"><ReviewHeading eyebrow="创作简报" />
+    {material && <details><summary>写作素材：{material.status === 'applied' ? `已载入 v${material.version} · ${material.sample_count} 个样本` : '未使用已审核素材'}</summary><ReviewRows rows={[
+      ['素材版本', material.knowledge_version_id], ['写作参考', material.writing_guidance],
+      ['来源证据', material.evidence_sample_ids], ['适用限制', material.limitations],
+    ]} /></details>}
+    <ReviewRows rows={briefLabels.map(([label, key]) => [label, brief[key]])} /></div>
 }
 
 interface TitleReviewProps extends ReviewProps {
@@ -43,7 +66,7 @@ export function TitleReview({ interrupt, onConfirm, onRegenerate }: TitleReviewP
       <ReviewHeading eyebrow="书名候选" title="先选择，再确认使用" />
       {visible.map((item) => <Button key={item.title} type="text" block aria-pressed={selected?.title === item.title}
         className={selected?.title === item.title ? 'selected' : ''} onClick={() => setSelected(item)}>
-        <span className="title-choice"><strong>{item.title}</strong><span>{item.category && <Tag>{item.category}</Tag>}{item.total_score != null && <small>{item.total_score} / 40</small>}</span></span>
+        <span className="title-choice"><strong>{item.title}</strong><span>{item.category && <Tag>{item.category}</Tag>}{item.total_score != null && <small>{item.score_max ? `${item.total_score} / ${item.score_max}` : `评分 ${item.total_score}`}</small>}</span></span>
         {item.hint && <small>{item.hint}</small>}
       </Button>)}
       {suggestions.length > 3 && <Button type="link" className="expand-titles" onClick={() => setExpanded((value) => !value)}>{expanded ? '收起候选' : `展开其余 ${suggestions.length - 3} 个`}</Button>}
@@ -134,6 +157,18 @@ export function QualityReview({ interrupt }: ReviewProps) {
   return <div className="review-surface quality-review">
     <ReviewHeading eyebrow="质量报告" title={interrupt.chapter_number ? `第 ${interrupt.chapter_number} 章` : undefined} />
     {asText(payload.reason) && <p>{asText(payload.reason)}</p>}
+    <ReaderComprehensionReview value={gate.reader_comprehension} />
+    {gate.goal_acceptance !== undefined && <details open>
+      <summary>原始目标验收</summary>
+      {gate.goal_review_required === true && <p role="alert">目标未满足或证据不足，不能以接受质量问题代替验收。</p>}
+      <ReviewValue value={gate.goal_acceptance} />
+    </details>}
+    {gate.fulfillment_review_required === true && <div role="alert">
+      <strong>计划兑现尚未确认，章节未归档</strong>
+      <details open><summary>需要核对的结果</summary><ReviewRows rows={[
+        ['整书规划兑现', gate.plan_fulfillment], ['近期推进兑现', gate.tactical_fulfillment],
+      ]} /></details>
+    </div>}
     {rows.length > 0 && <ReviewRows rows={rows} />}
     {wordCount && <div className="quality-density"><span>有效内容密度</span><strong>{densityText(wordCount.effective_density)}</strong></div>}
     {issues.length > 0 && <details open><summary>问题、证据与处理建议</summary><ReviewValue value={issues as JsonValue} /></details>}

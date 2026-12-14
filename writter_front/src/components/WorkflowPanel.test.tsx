@@ -259,7 +259,7 @@ describe('WorkflowPanel titles', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /死者请于雨夜回信/ }))
     expect(onResume).not.toHaveBeenCalled()
-    expect(screen.getByText('35 / 40')).toBeInTheDocument()
+    expect(screen.getByText('评分 35')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '确认使用《死者请于雨夜回信》' }))
     expect(onResume).toHaveBeenCalledWith(expect.objectContaining({ title: '死者请于雨夜回信' }))
   })
@@ -488,7 +488,7 @@ describe('WorkflowPanel recovery', () => {
       />,
     )
 
-    expect(screen.getByText('可继续')).toBeInTheDocument()
+    expect(screen.getByText('进度已保留')).toBeInTheDocument()
     expect(screen.getByText('第 3 章质量审读可继续')).toBeInTheDocument()
     expect(screen.getByText('草稿已保留，等待继续')).toBeInTheDocument()
     expect(screen.queryByText('尚未开始执行')).not.toBeInTheDocument()
@@ -509,7 +509,7 @@ describe('WorkflowPanel completed history', () => {
       />,
     )
 
-    expect(screen.getByText('执行已完成，节点历史未保留')).toBeInTheDocument()
+    expect(screen.getByText('章节已生成，本页没有更早的步骤记录')).toBeInTheDocument()
     expect(screen.queryByText('尚未开始执行')).not.toBeInTheDocument()
   })
 })

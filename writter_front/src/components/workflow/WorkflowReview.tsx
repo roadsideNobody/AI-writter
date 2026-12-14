@@ -1,5 +1,5 @@
 import { PauseCircleOutlined } from '@ant-design/icons'
-import { Button, Input, Segmented } from 'antd'
+import { Button, Input, Popconfirm, Segmented } from 'antd'
 import { useState } from 'react'
 import type {
   ChapterPlanRevisionScope, InterruptInfo, JsonValue, ReviewDecision, TitleSuggestion,
@@ -7,13 +7,14 @@ import type {
 import { requiresHumanReview } from '@/workflowReviewPolicy'
 import {
   ChapterOutlineReview, CreativeBriefReview, MacroOutlineReview, QualityReview,
-  RevisionReview, SummaryReview, TitleReview,
+  RevisionReview, SummaryReview, TitleReview, GenreStrategyReview,
 } from './ReviewContents'
 import { CharacterDesignReview } from './CharacterDesignReview'
+import { FactReview } from './FactReview'
 import { ChapterPlanReview } from './ChapterPlanReview'
 import { NovelPlanProposalReview } from './NovelPlanProposalReview'
 import {
-  outlineFrom, proposalPayload, summaryReviewDetails, summaryTextsDistinct, titleCandidates,
+  asRecord, outlineFrom, proposalPayload, summaryReviewDetails, summaryTextsDistinct, titleCandidates,
 } from './valueHelpers'
 
 interface Props {
@@ -66,11 +67,12 @@ function decisionValue(
 }
 
 function primaryLabel(action: string): string {
+  if (action === 'review_or_modify_genre_strategy') return '确认题材策略'
   if (action === 'review_or_modify_creative_brief') return '确认创作简报'
   if (action === 'review_or_modify_character_design') return '确认角色设计'
   if (['review_or_modify_novel_plan', 'review_novel_plan'].includes(action)) return '确认整书规划'
   if (action === 'review_or_provide_chapter_outline') return '使用细纲，生成正文'
-  if (action === 'review_or_modify_chapter_plan') return '确认战术与细纲，生成正文'
+  if (action === 'review_or_modify_chapter_plan') return '确认推进方案与章节细纲，生成正文'
   if (action === 'review_reflection_issues') return '接受本章'
   if (action === 'ready_for_next_chapter') return '生成下一章'
   if (action === 'confirm_revision') return '接受修订'
@@ -82,6 +84,7 @@ function primaryLabel(action: string): string {
 interface TitleActions { confirm: (item: TitleSuggestion) => void; regenerate: () => void }
 
 function reviewContent(interrupt: InterruptInfo, title: TitleActions) {
+  if (interrupt.action === 'review_or_modify_genre_strategy') return <GenreStrategyReview interrupt={interrupt} />
   if (interrupt.action === 'review_or_modify_creative_brief') return <CreativeBriefReview interrupt={interrupt} />
   if (interrupt.action === 'confirm_or_provide_title') {
     return <TitleReview interrupt={interrupt} onConfirm={title.confirm} onRegenerate={title.regenerate} />
@@ -104,23 +107,32 @@ function reviewContent(interrupt: InterruptInfo, title: TitleActions) {
 }
 
 function QualityActions({ interrupt, onResume }: Omit<Props, 'autoMode' | 'onRetry' | 'interrupt'> & { interrupt: InterruptInfo }) {
+  const gate = asRecord(proposalPayload(interrupt)?.gate)
+  const blocked = gate?.goal_review_required === true
+  const readerBlocked = gate?.reader_review_required === true
   const accept = () => onResume(decisionValue(interrupt, 'accept'))
   const revise = () => onResume(decisionValue(interrupt, 'revise', 'revise'))
   const regenerate = () => onResume(decisionValue(interrupt, 'regenerate'))
   return <div className="interrupt-actions">
-    <Button type="primary" onClick={accept}>{primaryLabel(interrupt.action)}</Button>
+    {!readerBlocked && <Popconfirm title="仍要接受当前章节？" description="已发现的问题或未确认的结果不会因此变为通过。" okText="确认接受" cancelText="返回核对" onConfirm={accept}>
+      <Button type="primary" disabled={blocked}>{primaryLabel(interrupt.action)}</Button>
+    </Popconfirm>}
     <Button onClick={revise}>按建议修订</Button>
+    {(blocked || readerBlocked) && <Button onClick={() => onResume(decisionValue(interrupt, 'revise', 'retry'))}>{readerBlocked ? '重新审读' : '重新审读目标'}</Button>}
     <Button onClick={regenerate}>重新生成正文</Button>
   </div>
 }
 
 function UnavailableActions({ interrupt, onResume }: Omit<Props, 'autoMode' | 'onRetry' | 'interrupt'> & { interrupt: InterruptInfo }) {
+  const blocked = proposalPayload(interrupt)?.goal_review_required === true
   const retry = () => onResume(decisionValue(interrupt, 'revise', 'retry'))
   const accept = () => onResume(decisionValue(interrupt, 'accept'))
   const rewrite = () => onResume(decisionValue(interrupt, 'regenerate'))
   return <div className="interrupt-actions">
     <Button type="primary" onClick={retry}>重新审读</Button>
-    <Button onClick={accept}>接受并标记未审读</Button>
+    <Popconfirm title="接受未经审读的章节？" description="本章将保留未审读标记，不代表质量通过。" okText="确认接受" cancelText="返回核对" onConfirm={accept}>
+      <Button disabled={blocked}>接受并标记未审读</Button>
+    </Popconfirm>
     <Button onClick={rewrite}>重写正文</Button>
   </div>
 }
@@ -151,7 +163,7 @@ function SummaryRepairActions({ interrupt, onResume }: Omit<Props, 'autoMode' | 
 interface InstructionProps { interrupt: InterruptInfo; onResume: (value: unknown) => void }
 
 const chapterPlanScopes = [
-  { label: '仅近期战术', value: 'tactical' },
+  { label: '仅近期推进方案', value: 'tactical' },
   { label: '仅当前章细纲', value: 'chapter_outline' },
   { label: '两者一起', value: 'both' },
 ] as const
@@ -169,7 +181,7 @@ function ChapterPlanInstructionEditor({ interrupt, onResume }: InstructionProps)
     <label>修改范围<Segmented block value={scope} options={[...chapterPlanScopes]}
       onChange={(value) => setScope(value as ChapterPlanRevisionScope)} /></label>
     <Input.TextArea aria-label="章节计划修改要求" value={instruction}
-      onChange={(event) => setInstruction(event.target.value)} placeholder="说明要调整的战术或细纲，不会直接修改原始 JSON"
+      onChange={(event) => setInstruction(event.target.value)} placeholder="输入本次调整要求"
       autoSize={{ minRows: 2, maxRows: 5 }} />
     <Button disabled={!instruction.trim()} onClick={submit}>按范围重新生成</Button>
   </div>
@@ -201,7 +213,7 @@ function StandardActions({ interrupt, onResume, acceptDisabled }: StandardAction
   const regenerate = () => onResume(decisionValue(interrupt, 'regenerate'))
   const canRegenerate = interrupt.action !== 'ready_for_next_chapter'
   const acceptLabel = interrupt.proposal?.kind === 'chapter_plan'
-    ? '确认战术与细纲，生成正文' : primaryLabel(interrupt.action)
+    ? '确认推进方案与章节细纲，生成正文' : primaryLabel(interrupt.action)
   return <div className="interrupt-actions">
     <Button type="primary" disabled={acceptDisabled} onClick={accept}>{acceptLabel}</Button>
     {canRegenerate && <Button onClick={regenerate}>重新生成</Button>}
@@ -210,6 +222,14 @@ function StandardActions({ interrupt, onResume, acceptDisabled }: StandardAction
 
 export function WorkflowReview({ interrupt, autoMode, onResume }: Props) {
   if (!interrupt) return null
+  if (interrupt.action === 'creative_paused') return <section className="interrupt-block">
+    <div className="interrupt-title"><PauseCircleOutlined /> 自主创作已暂停</div>
+    <p>{interrupt.message}</p>
+    {interrupt.retryable !== false && <Button onClick={() => onResume({ action: 'retry' })}>重新检查并恢复</Button>}
+  </section>
+  if (interrupt.action === 'fact_review_required' || interrupt.proposal?.kind === 'fact_review') {
+    return <FactReview key={proposalIdentity(interrupt)} interrupt={interrupt} onResume={onResume} />
+  }
   const novelPlanReview = ['review_or_modify_novel_plan', 'review_novel_plan'].includes(interrupt.action)
     || interrupt.proposal?.kind === 'novel_plan'
   const chapterPlanReview = interrupt.action === 'review_or_modify_chapter_plan'

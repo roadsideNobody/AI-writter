@@ -12,7 +12,9 @@ from application.prompts.version import PROMPT_VERSION
 from application.schemas.agent_state import NovelAgentState, PendingProposal
 
 PROPOSAL_KINDS = {
+    "fact_review",
     "creative_brief",
+    "genre_strategy",
     "character_design",
     "title",
     "summary",
@@ -25,7 +27,7 @@ PROPOSAL_KINDS = {
 }
 LEGACY_WORKFLOW_SCHEMA_VERSION = 2
 CURRENT_WORKFLOW_SCHEMA_VERSION = 5
-ReviewAction = Literal["accept", "regenerate", "revise", "replace"]
+ReviewAction = Literal["accept", "regenerate", "revise", "replace", "recheck"]
 
 
 @dataclass(frozen=True)
@@ -40,7 +42,9 @@ class ReviewDecision:
 
 
 _REPLACEMENT_TYPES: dict[str, tuple[type, ...]] = {
+    "fact_review": (str,),
     "creative_brief": (Mapping,),
+    "genre_strategy": (Mapping,),
     "character_design": (Mapping,),
     "title": (str, Mapping),
     "summary": (str, Mapping),
@@ -176,6 +180,8 @@ def _envelope_decision(
     if raw.get("proposal_id") != proposal["proposal_id"]:
         raise StaleWorkflowDecisionError("提案已更新，本次决定未执行")
     action = raw.get("decision")
+    if action == "recheck" and proposal["kind"] == "fact_review":
+        return ReviewDecision("recheck")
     if action == "modify":
         return _modify_decision(raw, proposal)
     if action == "accept":

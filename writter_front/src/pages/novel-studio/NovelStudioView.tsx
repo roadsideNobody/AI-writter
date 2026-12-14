@@ -1,27 +1,74 @@
-import { Button, Dropdown, Input, Progress, Segmented, Tooltip, type MenuProps } from 'antd'
+import { App, Button, Dropdown, Input, Progress, Segmented, Tooltip, type MenuProps } from 'antd'
+import { useState } from 'react'
 import {
-  EditOutlined, FileDoneOutlined, FileTextOutlined, HistoryOutlined, LeftOutlined, MoreOutlined, PauseCircleOutlined,
+  DownloadOutlined, EditOutlined, FileDoneOutlined, FileTextOutlined, HistoryOutlined, LeftOutlined, MoreOutlined, PauseCircleOutlined,
   PlayCircleOutlined, ProjectOutlined, ReloadOutlined, SaveOutlined, StopOutlined, UnorderedListOutlined,
 } from '@ant-design/icons'
 import { MarkdownManuscript } from '@/components/MarkdownManuscript'
+import { ReaderComprehensionReview } from '@/components/workflow/ReaderComprehensionReview'
+import { CreativeWorkspace } from '@/components/creative/CreativeWorkspace'
 import { NovelPlanView } from '@/components/novel-plan/NovelPlanView'
 import { PlanReplanDialog } from '@/components/novel-plan/PlanReplanDialog'
 import { WorkflowPanel } from '@/components/WorkflowPanel'
+import { FactLedger } from '@/components/workflow/FactLedger'
 import { qualityScoreOutOfFive } from '@/components/workflow/presentation'
 import type { ChapterSummary } from '@/types/novel'
 import type { NovelStudioController } from './useNovelStudioController'
+import { novelApi } from '@/api/novel'
+
+function ManuscriptDownload({ controller }: { controller: NovelStudioController }) {
+  const { message } = App.useApp()
+  const [downloading, setDownloading] = useState(false)
+  const available = controller.document.chapters.some((chapter) => chapter.status === 'completed')
+  const download = async (format: 'txt' | 'md') => {
+    setDownloading(true)
+    let url: string | undefined
+    try {
+      const blob = await novelApi.exportManuscript(controller.novelId, format)
+      url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      const title = controller.document.novel?.title || 'manuscript'
+      const safeTitle = Array.from(title).map((char) => char.charCodeAt(0) < 32 ? '_' : char)
+        .join('').replace(/[<>:"/\\|?*]/g, '_').slice(0, 100).replace(/^[. ]+|[. ]+$/g, '') || 'manuscript'
+      anchor.download = `${safeTitle}.${format}`
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+    } catch {
+      message.error('整书导出失败，请重试')
+    } finally {
+      if (url) URL.revokeObjectURL(url)
+      setDownloading(false)
+    }
+  }
+  return <Dropdown disabled={!available || downloading} trigger={['click']} menu={{
+    items: [{ key: 'txt', label: 'TXT' }, { key: 'md', label: 'Markdown' }],
+    onClick: ({ key }) => { if (key === 'txt' || key === 'md') void download(key) },
+  }}><Tooltip title="导出整书"><Button aria-label="导出整书" icon={<DownloadOutlined />}
+    disabled={!available || downloading} loading={downloading} /></Tooltip></Dropdown>
+}
 
 function WorkflowAction({ controller }: { controller: NovelStudioController }) {
-  const { workflow, autoMode, autoRunActive } = controller
+  const { workflow, autoMode } = controller
   const status = workflow.state.status
+  const interrupt = workflow.state.interrupt
   const busy = ['running', 'stalled', 'cancelling'].includes(status)
   if (controller.isCompleted) return (
     <Button type="primary" icon={<FileDoneOutlined />} onClick={() => controller.setEditor({ workspaceMode: 'chapter', mobilePanel: 'editor' })}>查看完稿</Button>
   )
+  if (workflow.state.syncState === 'unknown') return (
+    <Button icon={<ReloadOutlined />} onClick={() => void workflow.sync(true).catch(() => undefined)}>重新核对进度</Button>
+  )
+  if (workflow.state.syncState === 'syncing') return <Button loading disabled>正在读取进度</Button>
   if (busy) return (
     <Button danger icon={<StopOutlined />} loading={status === 'cancelling'} onClick={controller.stopWriting}>停止</Button>
   )
-  if (status === 'paused' && autoMode && !autoRunActive) return (
+  if ((status === 'error' && workflow.state.retryable === false)
+    || (status === 'paused' && interrupt?.retryable === false)) return (
+    <Button aria-label="查看暂停原因" icon={<PauseCircleOutlined />} onClick={() => controller.setEditor({ mobilePanel: 'workflow' })}>查看暂停原因</Button>
+  )
+  if (status === 'paused' && autoMode && interrupt?.action !== 'creative_paused') return (
     <Button type="primary" icon={<PlayCircleOutlined />} onClick={controller.continueAutoWriting}>继续自动创作</Button>
   )
   if (status === 'paused') return (
@@ -43,6 +90,10 @@ function StudioHeader({ controller }: { controller: NovelStudioController }) {
         <h1>{novel?.title || '未命名作品'}</h1>
       </div>
       <div className="studio-actions">
+        <ManuscriptDownload controller={controller} />
+        {novel?.total_outline?.author_config?.author_mode === 'autonomous_v1' && <CreativeWorkspace key={controller.novelId} novelId={controller.novelId}
+          chapter={controller.document.selectedChapter} revision={controller.workflow.state.creativeRevision} />}
+        <FactLedger novelId={controller.novelId} activeReview={controller.workflow.state.interrupt} onResume={controller.resumeWriting} />
         <Segmented
           value={controller.autoMode ? 'auto' : 'manual'}
           onChange={(value) => controller.setAutoMode(value === 'auto')}
@@ -75,7 +126,7 @@ const mobileTabs = [
   { value: 'chapters', label: '目录', icon: <UnorderedListOutlined /> },
   { value: 'plan', label: '规划', icon: <ProjectOutlined /> },
   { value: 'editor', label: '正文', icon: <FileTextOutlined /> },
-  { value: 'workflow', label: '执行', icon: <HistoryOutlined /> },
+  { value: 'workflow', label: '进度', icon: <HistoryOutlined /> },
 ] as const
 
 function StudioMobileTabs({ controller }: { controller: NovelStudioController }) {
@@ -156,7 +207,7 @@ function ChapterSidebar({ controller }: { controller: NovelStudioController }) {
   return (
     <aside className={`manuscript-panel studio-pane ${mobilePanel === 'chapters' ? 'mobile-active' : ''}`}>
       <div className="panel-heading">
-        <div><span className="eyebrow">Manuscript</span><h2>{showPlan ? '规划索引' : '章节目录'}</h2></div>
+        <div><span className="eyebrow">作品内容</span><h2>{showPlan ? '规划索引' : '章节目录'}</h2></div>
         <Tooltip title="刷新目录">
           <Button type="text" icon={<ReloadOutlined />} onClick={() => void controller.refresh()} />
         </Tooltip>
@@ -180,7 +231,7 @@ function PlanIndex({ controller }: { controller: NovelStudioController }) {
   if (!plan) return <div className="plan-index-empty">等待整书规划归档</div>
   const window = tacticalPlan?.window
   return <div className="plan-index"><div><strong>V{plan.version}</strong><span>{plan.scale.target_chapters} 章 · {plan.scale.target_volumes} 卷</span></div>
-    {window && <div className="plan-index-tactical"><strong>战术 V{window.version}</strong>
+    {window && <div className="plan-index-tactical"><strong>推进方案 V{window.version}</strong>
       <span>近期 {window.start_chapter} - {window.end_chapter} 章</span></div>}
     <ol>{plan.volumes.map((volume) => <li key={volume.volume_id}><span>{volume.title || volume.volume_id}</span>
       <small>{volume.start_chapter} - {volume.end_chapter} 章</small></li>)}</ol></div>
@@ -245,12 +296,13 @@ function EditorActions({ controller }: { controller: NovelStudioController }) {
 
 function EditorToolbar({ controller, live }: { controller: NovelStudioController; live: boolean }) {
   const { editorMode, editorTitle, progress } = controller.document
+  const reviewingFacts = controller.workflow.state.interrupt?.action === 'fact_review_required'
   return (
     <div className="editor-toolbar">
       <div>
-        <span className="eyebrow">{live ? 'Live Draft' : 'Chapter Editor'}</span>
+        <span className="eyebrow">{live ? reviewingFacts ? '待事实核对正文' : '正在生成正文' : '章节正文'}</span>
         {live ? (
-          <h2>AI 正在撰写第 {progress?.current_chapter ? progress.current_chapter + 1 : 1} 章</h2>
+          <h2>{reviewingFacts ? '待核对第' : 'AI 正在撰写第'} {progress?.current_chapter ? progress.current_chapter + 1 : 1} 章</h2>
         ) : editorMode === 'edit' ? (
           <Input value={editorTitle} onChange={(event) => controller.setEditor({ editorTitle: event.target.value })} variant="borderless" />
         ) : <h2>{editorTitle || '未命名章节'}</h2>}
@@ -260,12 +312,24 @@ function EditorToolbar({ controller, live }: { controller: NovelStudioController
   )
 }
 
-function EmptyEditor() {
+function EmptyEditor({ controller }: { controller: NovelStudioController }) {
+  const status = controller.workflow.state.status
+  const messages = {
+    running: ['正在准备创作内容', '任务正在后台执行，章节生成后会显示在这里；可切换到进度查看当前阶段。'],
+    paused: ['等待你的确认', '请在进度面板审阅当前提案，确认后继续创作。'],
+    cancelling: ['正在停止任务', '请等待服务端确认停止，暂勿重复启动任务。'],
+    recoverable: ['创作进度已保留', '可从已保存的检查点继续，或在目录中选择已有章节。'],
+    error: ['当前步骤未完成', '请在进度面板查看失败原因，再决定是否重试。'],
+    stalled: ['需要核对任务进度', '请先刷新状态，不要重复启动正在执行的任务。'],
+    completed: ['章节已生成', '请从目录选择章节阅读。'],
+    idle: ['稿纸已经铺好', '点击“继续创作”，或在目录中选择已经完成的章节。'],
+  }
+  const [title, description] = messages[status]
   return (
     <div className="blank-page">
       <EditOutlined />
-      <h2>稿纸已经铺好</h2>
-      <p>点击“继续创作”，或从左侧选择已经完成的章节。</p>
+      <h2>{title}</h2>
+      <p>{description}</p>
     </div>
   )
 }
@@ -273,7 +337,7 @@ function EmptyEditor() {
 function EditorBody({ controller, live }: { controller: NovelStudioController; live: boolean }) {
   const { editorContent, editorMode } = controller.document
   const content = controller.workflow.state.draft || editorContent
-  if (!content) return <EmptyEditor />
+  if (!content) return <EmptyEditor controller={controller} />
   if (!live && editorMode === 'edit') return (
     <Input.TextArea
       className="manuscript-editor" value={editorContent} autoSize={false}
@@ -285,7 +349,7 @@ function EditorBody({ controller, live }: { controller: NovelStudioController; l
       }}
     />
   )
-  return <MarkdownManuscript content={content} live={live} />
+  return <MarkdownManuscript content={content} live={live && controller.workflow.state.status === 'running'} />
 }
 
 function ChapterEditor({ controller }: { controller: NovelStudioController }) {
@@ -296,6 +360,9 @@ function ChapterEditor({ controller }: { controller: NovelStudioController }) {
   return (
     <section className={`editor-panel studio-pane ${active}`}>
       <EditorToolbar controller={controller} live={live} />
+      {!live && controller.document.selectedChapter?.reader_comprehension && <ReaderComprehensionReview
+        expanded={false}
+        value={{ ...controller.document.selectedChapter.reader_comprehension, status: 'passed' }} />}
       <EditorBody controller={controller} live={live} />
     </section>
   )

@@ -2,6 +2,11 @@ import type { WorkflowViewState } from '@/hooks/useWorkflowStream'
 
 export const nodeLabels: Record<string, string> = {
   type_confirmation: '确认题材', creative_brief_node: '凝练创作简报',
+  research_material_node: '载入写作素材',
+  creative_development_node: '自主立项', creative_decision_node: '人物行动决策',
+  creative_postprocess_node: '更新角色与伏笔', creative_recap_node: '章节复盘',
+  creative_experiment_node: '评估创作策略',
+  genre_strategy_node: '生成题材策略', genre_strategy_review_node: '审阅题材策略',
   creative_brief_review_node: '审阅创作简报', character_design_node: '设计核心角色',
   character_design_review_node: '审阅角色设计', title_node: '推敲书名',
   title_review_node: '选择书名', summary_node: '撰写简介', summary_review_node: '审阅简介',
@@ -9,9 +14,12 @@ export const nodeLabels: Record<string, string> = {
   novel_plan_initialize_node: '初始化整书规划', novel_plan_volume_node: '生成分卷骨架',
   novel_plan_finalize_node: '校验整书规划', novel_plan_review_node: '审阅整书规划',
   plan_reconciliation_node: '核对计划兑现',
+  chapter_plan_review_node: '章节方案待审阅',
+  tactical_plan_node: '安排近期推进', chapter_quota_node: '确认本章额度',
   chapter_outline_node: '设计细纲', chapter_outline_review_node: '细纲待审阅',
   chapter_writer_node: '撰写正文', chapter_compaction_node: '压缩冗余', reflection_node: '质量审读',
   reflection_review_node: '审阅质量报告',
+  fact_review_node: '核对事实证据',
   revision_node: '修订章节', revision_review_node: '确认修订', persist_node: '归档稿件',
   chapter_summary: '生成章节摘要', story_state: '更新故事状态',
   metadata_persist_node: '保存作品设定', progress_check_node: '核对进度', router_agent: '规划下一步',
@@ -19,6 +27,13 @@ export const nodeLabels: Record<string, string> = {
 
 export const nodeDescriptions: Record<string, string> = {
   type_confirmation: '正在确认作品题材和基础约束。', creative_brief_node: '正在明确故事母题、核心冲突与读者体验。',
+  research_material_node: '正在按题材绑定已审核素材及来源证据。',
+  creative_development_node: '正在比较候选、隔离试稿与独立评估，尚未形成正式章节。',
+  creative_decision_node: '正在检查人物动机、可行行动及其代价。',
+  creative_postprocess_node: '正在根据已归档正文更新角色、关系和伏笔。',
+  creative_recap_node: '正在核对章节兑现与后续调整。',
+  creative_experiment_node: '正在评估创作策略；模型结果不代表真人反馈。',
+  genre_strategy_node: '正在根据题材选择生成本作品专属策略。', genre_strategy_review_node: '题材策略已经生成，正在等待你的决定。',
   creative_brief_review_node: '创作简报已经生成，正在等待你的决定。', character_design_node: '正在设计人物动机、关系与典故姓名。',
   character_design_review_node: '角色与姓名候选已经生成，正在等待你的决定。', title_node: '正在生成或确认小说名称。',
   title_review_node: '书名候选已经生成，正在等待你的选择。', summary_node: '正在整理故事简介与内部策划摘要。',
@@ -69,6 +84,9 @@ export function chapterNumberFromState(state: WorkflowViewState): number | undef
 }
 
 const reviewNodes: Record<string, string> = {
+  fact_review_required: 'fact_review_node',
+  review_or_modify_genre_strategy: 'genre_strategy_review_node',
+  review_or_modify_chapter_plan: 'chapter_plan_review_node',
   review_or_modify_creative_brief: 'creative_brief_review_node',
   review_or_modify_character_design: 'character_design_review_node',
   confirm_or_provide_title: 'title_review_node', confirm_or_provide_summary: 'summary_review_node',
@@ -87,12 +105,12 @@ export function presentationNode(state: WorkflowViewState): string {
 
 export function stagePresentation(state: WorkflowViewState, chapterPrefix: string) {
   if (state.status === 'completed') return {
-    label: '全书创作完成', description: '计划章节已全部归档，可以查看、编辑或导出完整书稿。',
+    label: '计划章节已全部生成', description: '章节已归档，质量审阅和计划兑现以各章记录为准。',
   }
   const node = presentationNode(state)
   const label = nodeLabels[node] ?? '当前步骤'
   const chapterNodes = ['chapter_outline_node', 'chapter_outline_review_node', 'chapter_writer_node',
-    'reflection_node', 'reflection_review_node', 'revision_node', 'revision_review_node',
+    'reflection_node', 'reflection_review_node', 'revision_node', 'revision_review_node', 'fact_review_node',
     'chapter_compaction_node', 'chapter_summary', 'story_state', 'persist_node']
   const contextualLabel = chapterNodes.includes(node) ? `${chapterPrefix}${label}` : label
   if (state.status === 'error') return { label: `${contextualLabel}失败`, description: state.error || '当前步骤未能完成。' }
@@ -100,7 +118,7 @@ export function stagePresentation(state: WorkflowViewState, chapterPrefix: strin
     label: `${contextualLabel}可继续`,
     description: state.hasCheckpointDraft ? '本章草稿和创作进度均已保留，继续后不会重写前文。' : '创作进度已保留，可以从当前步骤继续。',
   }
-  return { label: node ? contextualLabel : '等待开始创作', description: nodeDescriptions[node] ?? '尚未开始本轮创作。' }
+  return { label: node ? contextualLabel : '等待开始创作', description: nodeDescriptions[node] ?? (node ? '正在处理当前创作步骤。' : '尚未开始本轮创作。') }
 }
 
 export function completedTimeline(state: WorkflowViewState): string[] {

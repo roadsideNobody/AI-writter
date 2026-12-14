@@ -1,0 +1,304 @@
+"""Regression tests for anti-padding, writer LLM routing, and M-layer memory."""
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from application.agents.chapter_writer_node import chapter_writer_node
+from application.orchestrator import NovelOrchestrator
+from application.scene_queue import SceneQueueContext, _extend_short_scene
+from config import settings
+from infrastructure.memory.postgres_memory import PostgresMemoryAdapter
+
+
+@pytest.mark.asyncio
+async def test_short_scene_does_not_pad_when_word_count_padding_disabled(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "ALLOW_WORD_COUNT_PADDING", False)
+    llm = AsyncMock()
+    ctx = SceneQueueContext(
+        scenes=[{"location": "便利店"}],
+        chapter_outline={"chapter_number": 1, "title": "夜班"},
+        novel_type="suspense",
+        title="雨夜",
+        memory_context="",
+        llm=llm,
+        chapter_index=0,
+    )
+    original = "他推开门，迎面撞上穿雨衣的人。"
+    result = await _extend_short_scene(ctx, original, 1500)
+    assert result == original
+    llm.stream_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_chapter_writer_uses_dedicated_writer_llm_and_skips_padding(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "ALLOW_WORD_COUNT_PADDING", False)
+    default_llm = object()
+    writer_llm = object()
+    captured: list[object] = []
+
+    async def fake_draft(context, llm):
+        captured.append(llm)
+        return "紧凑无注水正文。" * 200, []
+
+    state = {
+        "novel_type": "suspense",
+        "title": "雾站",
+        "current_chapter_index": 0,
+        "chapter_outlines": [{"chapter_number": 1, "title": "开门", "scenes": []}],
+        "total_outline": {},
+    }
+    config = {
+        "configurable": {
+            "llm_config": {"llm_instance": default_llm, "writer_llm_instance": writer_llm}
+        }
+    }
+    with (
+        patch("application.agents.chapter_writer_node.bind_chapter_fact_input", new_callable=AsyncMock, return_value=(config, {})),
+        patch("application.agents.chapter_writer_node._generate_draft", side_effect=fake_draft),
+        patch("application.agents.chapter_writer_node._final_word_check", new_callable=AsyncMock) as pad,
+        patch("application.agents.chapter_writer_node.check_fact_artifact", new_callable=AsyncMock, side_effect=lambda s, c, t, k, cmd: cmd),
+    ):
+        await chapter_writer_node(state, config)
+
+    assert captured == [writer_llm]
+    pad.assert_not_called()
+
+
+def test_orchestrator_routes_dedicated_writer_model_when_configured(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "WRITER_LLM_PROVIDER", None)
+    monkeypatch.setattr(settings, "WRITER_MODEL_NAME", None)
+    base = NovelOrchestrator(
+        repository=object(),
+        memory_service=object(),
+        llm_config={"provider": "openai", "model": "reasoner-1", "openai_api_key": "k"},
+    )
+    assert base._get_writer_llm_instance() is base._get_llm_instance()
+
+    monkeypatch.setattr(settings, "WRITER_MODEL_NAME", "prose-writer-2")
+    split = NovelOrchestrator(
+        repository=object(),
+        memory_service=object(),
+        llm_config={"provider": "openai", "model": "reasoner-1", "openai_api_key": "k"},
+    )
+    assert split._get_writer_llm_instance() is not split._get_llm_instance()
+    assert split._get_writer_llm_instance().model == "prose-writer-2"
+
+
+def test_build_chapter_memory_keeps_head_middle_and_tail() -> None:
+    body = "开" * 1150 + "中段核心冲突" + "尾" * 1150
+    content, meta = PostgresMemoryAdapter.build_chapter_memory(
+        {"chapter_index": 0, "title": "夜谈", "content": body, "word_count": len(body)}
+    )
+    assert "中段摘录" in content
+    assert "中段核心冲突" in content
+    assert "上文结尾" in content
+    assert meta["chapter_index"] == 0
+
+
+def test_readability_analyzer_flags_zero_dialogue_and_ai_cliches() -> None:
+    from application.prose_polish import analyze_prose_readability
+
+    stiff = "他深吸一口气，眼中闪过一丝不易察觉的冷意，嘴角勾起一抹弧度。" + ("记录台账。" * 140)
+    metrics = analyze_prose_readability(stiff)
+    assert metrics["dialogue_count"] == 0
+    assert metrics["cliche_total"] >= 3
+    assert any("暂无人物对话" in msg for msg in metrics["warnings"])
+    assert any("高频 AI 套话" in msg for msg in metrics["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_patch_prose_span_and_polish_truncation_guard() -> None:
+    from application.prose_polish import patch_prose_span, polish_chapter_prose
+
+    class FakeLLM:
+        def __init__(self, reply: str) -> None:
+            self.reply = reply
+            self.prompts: list[str] = []
+
+        async def generate(self, prompt: str, **kwargs) -> str:
+            self.prompts.append(prompt)
+            return self.reply
+
+    llm = FakeLLM("“把手机放桌上。”他把门反锁。")
+    text = "门开了。他深吸一口气看着门口。雨还在下。"
+    start = text.index("他深吸")
+    end = text.index("雨还在下")
+    result = await patch_prose_span(llm, text, start, end, "suspense", "dialogue", "让对手开口")
+    assert result["original_span"] == "他深吸一口气看着门口。"
+    assert result["replacement_span"] == "“把手机放桌上。”他把门反锁。"
+    assert result["readability_after"]["dialogue_count"] == 1
+
+    short_llm = FakeLLM("太短了")
+    original = "完整章节正文。" * 40
+    assert await polish_chapter_prose(short_llm, original, "suspense") == original
+
+
+@pytest.mark.asyncio
+async def test_workbench_story_ledger_marks_due_soon_foreshadowing() -> None:
+    import json
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from application.workbench.service import WorkbenchService
+
+    state_json = json.dumps({
+        "updated_through_chapter": 3,
+        "timeline": {"current_time": "第三夜凌晨"},
+        "characters": [{"name": "汤寒光", "goal": "查明便签来源", "unknown_to_character": ["雨衣人身份"]}],
+        "open_conflicts": [{"id": "c1", "description": "失物盒手机归属"}],
+        "foreshadowing": [{"id": "f1", "description": "便签缺页", "introduced_chapter": 1, "target_chapter": 5, "status": "open"}],
+    }, ensure_ascii=False)
+
+    class Novels:
+        async def find_by_id_with_chapters(self, tenant, novel_id):
+            return SimpleNamespace(chapters=[object(), object(), object()])
+
+    class Memory:
+        async def get_hierarchical_context(self, tenant, novel_id, idx):
+            return f"<S层故事状态>\n{state_json}"
+
+    svc = WorkbenchService(None, Novels(), None, None, Memory())
+    ctx = SimpleNamespace(tenant_id=uuid4())
+    ledger = await svc.story_ledger(ctx, str(uuid4()))
+    assert ledger["chapter_count"] == 3
+    assert ledger["timeline"]["current_time"] == "第三夜凌晨"
+    assert ledger["foreshadowing"][0]["due_soon"] is True
+
+
+def test_due_foreshadowing_auto_pinned_and_alias_expansion() -> None:
+    import json
+    from application.continuity import due_foreshadowing_block, related_character_cards
+    from application.workbench.retrieval import expand_query_with_aliases
+
+    state_json = json.dumps({
+        "foreshadowing": [
+            {"id": "f1", "description": "失物盒夹层钥匙", "introduced_chapter": 1, "target_chapter": 4, "status": "open"},
+            {"id": "f2", "description": "远期大Boss真相", "introduced_chapter": 1, "target_chapter": 30, "status": "open"},
+        ]
+    }, ensure_ascii=False)
+    block = due_foreshadowing_block(f"<S层故事状态>\n{state_json}", chapter_number=3)
+    assert "失物盒夹层钥匙" in block
+    assert "远期大Boss真相" not in block
+
+    outline = {"main_characters": [{"name": "章乔木", "aliases": ["甲方老章", "前男友"]}]}
+    cards = related_character_cards(outline, "前男友走进了会议室")
+    assert len(cards) == 1 and cards[0]["name"] == "章乔木"
+
+    expanded = expand_query_with_aliases("前男友怎么说", [["章乔木", "前男友"]])
+    assert "章乔木" in expanded
+
+
+@pytest.mark.asyncio
+async def test_generate_next_chapter_beats_returns_structured_beats() -> None:
+    from application.workbench.beats import generate_next_chapter_beats
+
+    class BeatsLLM:
+        async def structured_generate(self, prompt, schema, **kwargs):
+            assert "对手或关键配角必须基于自身利益主动出招" in prompt
+            return {
+                "title": "推门进来的雨衣人",
+                "chapter_goal": "雨衣人进门索要手机，主角借核验凭证反套话",
+                "beats": [
+                    {
+                        "location": "夜灯便利店收银台",
+                        "characters": "汤寒光、雨衣人",
+                        "opponent_move": "雨衣人推门亮出伪造收据要求立即取走手机",
+                        "protagonist_action": "汤寒光故意报出错误手机壳颜色试探对方",
+                        "dialogue_focus": "围绕收据真伪和短信警告展开正面交锋",
+                        "outcome": "雨衣人露馅并伸手越过柜台抢夺失物盒",
+                    }
+                ],
+                "exit_hook": "失物盒里的锁屏手机突然震动，来电显示竟是汤寒光自己的号码。",
+            }
+
+    result = await generate_next_chapter_beats(
+        BeatsLLM(), novel_type="suspense", title="别把手机交给雨衣人",
+        chapter_number=2, guidance="让雨衣人进门对峙", settings_text="夜班规则",
+        story_ledger={"foreshadowing": [{"description": "残缺便签", "due_soon": True}]},
+        memory_context="", previous_tail="门外的人还在。",
+    )
+    assert result["chapter_number"] == 2
+    assert result["title"] == "推门进来的雨衣人"
+    assert len(result["beats"]) == 1
+    assert result["due_foreshadowing"][0]["description"] == "残缺便签"
+
+
+def test_bloated_story_state_projection_preserves_locations_weapons_and_transition() -> None:
+    import json
+    from application.continuity import build_budgeted_context, due_foreshadowing_block
+
+    bloated_state = {
+        "timeline": {"current_time": "凌晨3:10", "sequence_notes": ["历史冗长流水账" * 80 for _ in range(25)]},
+        "locations": [
+            {"character": "汤寒光", "location": "便利店外后巷", "since_chapter": 2},
+            {"character": "雨衣人", "location": "便利店内部（后门已反锁）", "since_chapter": 2},
+            {"character": "老周", "location": "便利店外后巷墙边", "since_chapter": 2},
+        ],
+        "characters": [
+            {"name": "汤寒光", "inventory": ["锁屏手机", "黄铜后门钥匙"], "physical_state": "右手虎口划伤"},
+            {"name": "雨衣人", "inventory": ["缠黑胶带短撬棍"], "physical_state": "被干粉喷脸"},
+        ],
+        "open_conflicts": [{"id": "c1", "description": "三方在后巷与店内僵持", "status": "open"}],
+        "foreshadowing": [
+            {"id": "f1", "description": "锁屏手机称老周那部在我这里", "introduced_chapter": 2, "target_chapter": None, "status": "open"},
+        ],
+        "last_transition": {"location": "便利店外后巷", "last_action": "锁屏手机亮起最后一条匿名警告"},
+    }
+    raw_memory = "<S层故事状态>\n" + json.dumps(bloated_state, ensure_ascii=False)
+    assert len(raw_memory) > 14000
+
+    budgeted = build_budgeted_context(raw_memory, max_chars=1800)
+    assert "便利店外后巷" in budgeted
+    assert "缠黑胶带短撬棍" in budgeted
+    assert "老周" in budgeted and "后巷墙边" in budgeted
+    assert "锁屏手机亮起最后一条匿名警告" in budgeted
+
+    due = due_foreshadowing_block(raw_memory, chapter_number=3)
+    assert "锁屏手机称老周那部在我这里" in due
+
+
+def test_research_material_prompt_transforms_counts_into_narrative_guidance() -> None:
+    from application.research.materials import material_prompt_block
+
+    brief = {
+        "research_material": {
+            "status": "applied",
+            "knowledge_version_id": "kv-1",
+            "project_genre": "suspense",
+            "version": 2,
+            "digest": "abc",
+            "opening_pattern_counts": {"immediate_crisis": 8, "social_pressure": 3},
+            "mechanism_counts": {"information_asymmetry": 6},
+            "writing_guidance": ["前500字建立具体损失"],
+            "originality_rules": ["禁照搬专名"],
+            "limitations": [],
+            "clusters": [],
+            "evidence_sample_ids": ["s1"],
+        }
+    }
+    block = material_prompt_block(brief, "chapter_outline")
+    assert "题材叙事节拍与风格锚点" in block
+    assert "开篇前500字直接抛出现实危机" in block
+    assert "利用双方掌握的信息差" in block
+    assert "kv-1" in block
+
+
+def test_add_continuity_memories_writes_story_state_snapshot() -> None:
+    from uuid import uuid4
+    from infrastructure.database.repository import _add_continuity_memories
+    from service.entities.chapter import Chapter
+
+    added: list[object] = []
+
+    class FakeSession:
+        def add(self, obj):
+            added.append(obj)
+
+    ch = Chapter(title="第一章", content="正文", chapter_index=0)
+    _add_continuity_memories(
+        FakeSession(), uuid4(), uuid4(), ch, "mem", {"type": "chapter", "chapter_index": 0},
+        "摘要", '{"timeline": {}}', None,
+    )
+    types = [getattr(item, "meta_data", {}).get("type") for item in added]
+    assert "story_state" in types
+    assert "story_state_snapshot" in types

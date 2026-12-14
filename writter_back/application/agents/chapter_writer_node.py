@@ -9,12 +9,15 @@ from langgraph.types import Command
 
 from application.continuity import build_story_bible
 from application.feature_policy import require_planning_v1
+from application.fact_workflow import attach_fact_input, bind_chapter_fact_input
+from application.fact_gate_workflow import check_fact_artifact
 from application.prompts.chapter_writer_prompts import (
-    CHAPTER_WRITER_TEMPERATURE,
     build_chapter_continue_prompt,
     build_chapter_system_prompt,
     build_chapter_writer_prompt,
+    writer_temperature,
 )
+from config import settings
 from application.scene_queue import (
     SceneQueueContext,
     build_previous_scene_digest,
@@ -55,15 +58,16 @@ class ChapterDraftContext:
 
 
 async def _final_word_check(
-    content: str, llm: LLMService, system_prompt: str, chapter_index: int
+    content: str, llm: LLMService, system_prompt: str, chapter_index: int,
+    outline: dict | None = None,
 ) -> str:
     """Expand only drafts that remain below the minimum chapter length."""
     if len(content) >= MIN_WORDS:
         return content
-    prompt = build_chapter_continue_prompt(len(content), content)
+    prompt = build_chapter_continue_prompt(len(content), content, outline)
     extra = await collect_streamed_text(
         llm, prompt, node="chapter_writer_node", chapter_index=chapter_index,
-        system_prompt=system_prompt, temperature=CHAPTER_WRITER_TEMPERATURE,
+        system_prompt=system_prompt, temperature=writer_temperature(),
         prefix="\n\n",
     )
     return content + extra
@@ -88,10 +92,14 @@ async def _get_prev_chapter_tail(
 
 
 def _draft_context(state: NovelAgentState, previous_tail: str) -> ChapterDraftContext:
+    from application.reader_entry import prose_reader_context
     outline = (state.get("chapter_outlines") or [{}])[-1]
     total = state.get("total_outline")
     outline = outline if isinstance(outline, dict) else {}
     total = total if isinstance(total, dict) else {}
+    enabled = state.get("reader_quality_version", total.get("reader_quality_version")) == 1
+    outline, total = prose_reader_context(outline, total, enabled=enabled,
+                                         chapter_number=int(state.get("current_chapter_index") or 0) + 1)
     return ChapterDraftContext(
         outline=outline,
         novel_type=str(state.get("novel_type") or ""),
@@ -131,7 +139,7 @@ async def _conservative_generate(context: ChapterDraftContext, llm: LLMService) 
     return await collect_streamed_text(
         llm, prompt, node="chapter_writer_node", chapter_index=context.chapter_index,
         system_prompt=build_chapter_system_prompt(context.novel_type),
-        temperature=CHAPTER_WRITER_TEMPERATURE,
+        temperature=writer_temperature(),
     )
 
 
@@ -139,7 +147,8 @@ async def _generate_draft(
     context: ChapterDraftContext, llm: LLMService
 ) -> tuple[str, list[dict]]:
     scenes = context.outline.get("scenes", [])
-    if isinstance(scenes, list) and len(scenes) >= SCENE_QUEUE_MIN_SCENES:
+    minimum = 1 if context.outline.get("creative_contract_version") == 1 else SCENE_QUEUE_MIN_SCENES
+    if isinstance(scenes, list) and len(scenes) >= minimum:
         queue = SceneQueueContext(
             scenes=scenes, chapter_outline=context.outline,
             novel_type=context.novel_type, title=context.title,
@@ -167,13 +176,18 @@ def _draft_command(content: str, ledger: list[dict]) -> Command:
 
 async def chapter_writer_node(
     state: NovelAgentState, config: RunnableConfig
-) -> Command[Literal["router_agent"]]:
+) -> Command[Literal["router_agent", "fact_review_node"]]:
     """Generate one chapter and leave review decisions to downstream nodes."""
     await require_planning_v1(
         config,
         workflow_schema_version=int(state.get("workflow_schema_version") or 2),
     )
-    llm = config["configurable"].get("llm_config", {}).get("llm_instance")
+    from application.goal_contract import current_goal_contract
+
+    contract = current_goal_contract(state)
+    config, fact_update = await bind_chapter_fact_input(state, config)
+    llm_cfg = config["configurable"].get("llm_config", {})
+    llm = llm_cfg.get("writer_llm_instance") or llm_cfg.get("llm_instance")
     if not llm:
         raise RuntimeError("章节正文生成失败：LLM 不可用")
     emit_workflow_event(
@@ -191,6 +205,11 @@ async def chapter_writer_node(
     context = _draft_context(state, previous_tail)
     content, ledger = await _generate_draft(context, llm)
     system_prompt = build_chapter_system_prompt(context.novel_type)
-    content = await _final_word_check(content, llm, system_prompt, index)
+    if not contract and settings.ALLOW_WORD_COUNT_PADDING:
+        content = await _final_word_check(content, llm, system_prompt, index, context.outline)
+    if settings.DE_AI_POLISH_ENABLED:
+        from application.prose_polish import polish_chapter_prose
+        content = await polish_chapter_prose(llm, content, context.novel_type)
     logger.info("【章节写作节点】完成 | 第%s章, %s字", index + 1, len(content))
-    return _draft_command(content, ledger)
+    command = attach_fact_input(_draft_command(content, ledger), fact_update)
+    return await check_fact_artifact(state, config, content, "body", command)

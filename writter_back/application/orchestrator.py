@@ -2,12 +2,13 @@
 
 import asyncio
 import logging
+from copy import deepcopy
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, cast
 
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from infrastructure.database.fenced_checkpointer import FencedPostgresSaver as AsyncPostgresSaver
 from langgraph.types import Command, Overwrite
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -15,8 +16,9 @@ from psycopg_pool import AsyncConnectionPool
 from application.events import WorkflowEvent
 from application.feature_policy import TenantPlanningLoader, feature_policy
 from application.quota_service import QuotaService
+from application.checkpoint_budget import budget_pause_interrupts, checkpoint_budget_blocker
 from application.errors import (
-    RetryableWorkflowError,
+    WorkflowCheckpointUnavailableError,
     StaleWorkflowDecisionError,
     WorkflowBusyError,
 )
@@ -26,6 +28,7 @@ from application.schemas.agent_state import NovelAgentState, PendingProposal
 from application.workflow_builder import WORKFLOW_NODES, create_novel_workflow
 from config import settings
 from infrastructure.database.repository import PostgresNovelRepository
+from infrastructure.database.story_fact_repository import PostgresStoryFactRepository
 from infrastructure.llm import AnthropicAdapter, DeepSeekAdapter, OpenAIAdapter
 from infrastructure.memory.postgres_memory import PostgresMemoryAdapter
 from service.entities.identity import TenantContext
@@ -34,6 +37,9 @@ from service.ports.agent_service import AgentOrchestrator
 logger = logging.getLogger("uvicorn")
 
 LARGE_STATE_FIELDS = {
+    "author_config",
+    "fact_continuation", "fact_artifact", "fact_gate_snapshot", "fact_reports",
+    "chapter_constraints",
     "current_chapter_content",
     "memory_context",
     "completed_chapters",
@@ -167,15 +173,18 @@ class NovelOrchestrator(AgentOrchestrator):
         llm_config: dict[str, Any],
         quota_service: QuotaService | None = None,
         tenant_planning_loader: TenantPlanningLoader | None = None,
+        research_library: Any = None,
     ) -> None:
         self.repository = repository
         self.memory_service = memory_service
         self.llm_config = llm_config
         self.quota_service = quota_service
         self.tenant_planning_loader = tenant_planning_loader
+        self.research_library = research_library
         self._workflow: Any = None
         self._checkpointer: Any = None
         self._llm_instance: Any = None
+        self._writer_llm_instance: Any = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._auto_mode: dict[str, bool] = {}
@@ -195,9 +204,9 @@ class NovelOrchestrator(AgentOrchestrator):
             return False
         return age.total_seconds() > TASK_REGISTRATION_GRACE_SECONDS
 
-    def _build_llm_instance(self) -> Any:
-        provider = self.llm_config.get("provider", "deepseek")
-        model = self.llm_config.get("model", "deepseek-chat")
+    def _build_llm_instance(self, provider: str | None = None, model: str | None = None) -> Any:
+        provider = provider or self.llm_config.get("provider", "deepseek")
+        model = model or self.llm_config.get("model", "deepseek-chat")
         timeout = float(self.llm_config.get("timeout", settings.LLM_TIMEOUT_SECONDS))
         max_retries = int(
             self.llm_config.get("max_retries", settings.LLM_MAX_RETRIES)
@@ -229,6 +238,17 @@ class NovelOrchestrator(AgentOrchestrator):
             self._llm_instance = self._build_llm_instance()
         return self._llm_instance
 
+    def _get_writer_llm_instance(self) -> Any:
+        writer_provider = self.llm_config.get("writer_provider") or settings.WRITER_LLM_PROVIDER
+        writer_model = self.llm_config.get("writer_model") or settings.WRITER_MODEL_NAME
+        if not writer_provider and not writer_model:
+            return self._get_llm_instance()
+        if self._writer_llm_instance is None:
+            self._writer_llm_instance = self._build_llm_instance(
+                provider=writer_provider, model=writer_model
+            )
+        return self._writer_llm_instance
+
     async def _ensure_workflow(self) -> None:
         if self._workflow is not None:
             return
@@ -254,7 +274,9 @@ class NovelOrchestrator(AgentOrchestrator):
     def set_auto_mode(
         self, context: TenantContext, thread_id: str, enabled: bool
     ) -> None:
-        self._auto_mode[self.execution_key(context, thread_id)] = enabled
+        key = self.execution_key(context, thread_id)
+        self._auto_mode[key] = enabled
+        self._execution_snapshots.setdefault(key, {})["auto_mode"] = enabled
 
     def _make_config(
         self,
@@ -264,7 +286,14 @@ class NovelOrchestrator(AgentOrchestrator):
     ) -> dict[str, Any]:
         internal_thread_id = self.execution_key(context, thread_id)
         llm = self._get_llm_instance() if include_llm else self._llm_instance
+        writer_llm = self._get_writer_llm_instance() if include_llm else self._writer_llm_instance
+        from infrastructure.database.creative_repository import PostgresCreativeRepository
+        from infrastructure.database.author_repository import PostgresAuthorRepository
+        from application.creative.style_service import CreativeStyleService
+        creative_repository = PostgresCreativeRepository(self.repository.async_session) if isinstance(self.repository, PostgresNovelRepository) else None
+        style_service = CreativeStyleService(PostgresAuthorRepository(self.repository.async_session), creative_repository) if creative_repository else None
         return {
+            "recursion_limit": 12000,
             "configurable": {
                 "thread_id": internal_thread_id,
                 "public_thread_id": thread_id,
@@ -272,6 +301,7 @@ class NovelOrchestrator(AgentOrchestrator):
                 "tenant_id": str(context.tenant_id),
                 "tenant_context": context,
                 "auto_mode": self._auto_mode.get(internal_thread_id, False),
+                "max_reflection_loops": settings.MAX_REFLECTION_LOOPS,
                 "workflow_review_v3_enabled": settings.WORKFLOW_REVIEW_V3_ENABLED,
                 "feature_policy": feature_policy,
                 "novel_planning_v1_enabled": feature_policy.novel_planning_v1_enabled(
@@ -280,9 +310,18 @@ class NovelOrchestrator(AgentOrchestrator):
                 "tenant_planning_loader": self.tenant_planning_loader,
                 "adaptive_compaction_enabled": settings.ADAPTIVE_COMPACTION_ENABLED,
                 "memory_service": self.memory_service,
+                "research_library": self.research_library,
                 "novel_repository": self.repository,
+                "creative_repository": creative_repository,
+                "creative_style_service": style_service,
+                "story_fact_repository": PostgresStoryFactRepository(self.repository.async_session)
+                if isinstance(self.repository, PostgresNovelRepository) else None,
                 "quota_service": self.quota_service,
-                "llm_config": {**self.llm_config, "llm_instance": llm},
+                "llm_config": {
+                    **self.llm_config,
+                    "llm_instance": llm,
+                    "writer_llm_instance": writer_llm or llm,
+                },
             }
         }
 
@@ -367,7 +406,7 @@ class NovelOrchestrator(AgentOrchestrator):
         key = self.execution_key(context, thread_id)
         snapshot = self._execution_snapshots.setdefault(key, {})
         now = datetime.now(timezone.utc).isoformat()
-        snapshot["status"] = status
+        snapshot["status"] = "cancelling" if snapshot.get("status") == "cancelling" else status
         snapshot["last_activity_at"] = now
         if active_node is not None:
             if active_node != snapshot.get("active_node"):
@@ -413,8 +452,14 @@ class NovelOrchestrator(AgentOrchestrator):
             lock.release()
         snapshot = self._execution_snapshots.get(key)
         if snapshot is not None:
+            if snapshot.get("status") == "cancelling":
+                status = "cancelled"
             snapshot["status"] = status
             snapshot["last_activity_at"] = datetime.now(timezone.utc).isoformat()
+            if status == "cancelled":
+                snapshot["message"] = "任务已停止，已确认的进度保留。"
+                snapshot["active_node"] = None
+                snapshot.pop("stage_started_at", None)
 
     async def cancel(self, context: TenantContext, thread_id: str) -> bool:
         key = self.execution_key(context, thread_id)
@@ -436,15 +481,17 @@ class NovelOrchestrator(AgentOrchestrator):
             message="正在结束当前任务",
             status="cancelling",
         )
-        task.cancel()
+        if not task.cancelling():
+            task.cancel()
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
         except Exception:
             logger.exception("Workflow task failed while cancelling %s", thread_id)
-        finally:
-            self.finish(context, thread_id, task=task, status="cancelled")
+        if not task.done():
+            return False
+        self.finish(context, thread_id, task=task, status="cancelled")
         return True
 
     async def invoke(
@@ -480,7 +527,7 @@ class NovelOrchestrator(AgentOrchestrator):
                 resume_value,
                 cast(PendingProposal, proposal),
             )
-            return Command(resume=resume_value)
+            return Command(resume=resume_value, update={"auto_mode": config["configurable"]["auto_mode"]})
         interrupts: list[Any] = []
         for task in getattr(snapshot, "tasks", []) or []:
             interrupts.extend(self._interrupt_values(getattr(task, "interrupts", [])))
@@ -552,13 +599,51 @@ class NovelOrchestrator(AgentOrchestrator):
         reasoning: str,
         extra_update: dict[str, Any] | None = None,
     ) -> None:
-        update = {"next_tool": next_node, "router_reasoning": reasoning}
+        update = {"next_tool": next_node, "router_reasoning": reasoning,
+                  "auto_mode": config["configurable"]["auto_mode"]}
         update.update(extra_update or {})
         await self._workflow.aupdate_state(
             config,
             update,
             as_node="router_agent",
         )
+
+    @staticmethod
+    def _reset_fact_retry_budget(
+        values: dict[str, Any], next_node: str,
+    ) -> dict[str, Any]:
+        if values.get("author_mode") == "autonomous_v1":
+            return {}
+        if next_node in {"reflection_node", "reflection_review_node", "revision_node"}:
+            from application.automatic_recovery import quality_retry_update
+
+            return quality_retry_update(values)
+        if next_node != "fact_review_node":
+            return {}
+        artifact = values.get("fact_artifact")
+        if not isinstance(artifact, dict) or not artifact.get("kind"):
+            return {}
+        raw_report = ((values.get("pending_proposal") or {}).get("payload") or {}).get("report")
+        if raw_report:
+            from application.fact_gate_workflow import _outdated_extraction_failure
+            from service.value_objects.fact_gate import FactGateReport
+            try:
+                if _outdated_extraction_failure(FactGateReport.model_validate(raw_report)):
+                    return {}
+            except (ValueError, TypeError):
+                return {}
+        recovery = values.get("automatic_recovery")
+        if not isinstance(recovery, dict):
+            return {}
+        attempts = dict(recovery.get("attempts") or {})
+        kind = artifact["kind"]
+        attempts.pop(f"事实审校:{kind}", None)
+        attempts.pop(f"事实提取:{kind}", None)
+        return {"automatic_recovery": {
+            **recovery,
+            "chapter": int(values.get("current_chapter_index") or 0),
+            "attempts": attempts,
+        }}
 
     async def prepare_retry_checkpoint(
         self, context: TenantContext, thread_id: str
@@ -570,10 +655,31 @@ class NovelOrchestrator(AgentOrchestrator):
         values = getattr(state, "values", {}) or {}
         next_nodes = tuple(getattr(state, "next", ()) or ())
         failed_node = self._failed_task_node(state)
+        automatic_review = self._automatic_review_node(state, config)
+        missing_repair = (values.get("plan_replan_request") or {}).get("repair_proposal_id") and not values.get("pending_proposal")
+        if missing_repair and (failed_node == "novel_plan_initialize_node" or "novel_plan_initialize_node" in next_nodes):
+            next_node = "novel_plan_initialize_node"
+            reasoning = "从同一运行的可信检查点恢复待修复计划提案"
+            extra = await self._recover_plan_repair_proposal(config, values)
+            await self._route_retry_node(config, next_node, reasoning, extra)
+            self.record_activity(context, thread_id, active_node=next_node, message=reasoning)
+            return next_node
+        if automatic_review:
+            extra = self._reset_fact_retry_budget(values, automatic_review)
+            await self._route_retry_node(
+                config, automatic_review,
+                f"由服务端自动处理当前阶段 {automatic_review}", extra,
+            )
+            return automatic_review
         if failed_node:
             next_node = failed_node
             reasoning = f"从原失败节点重试 {next_node}"
-            await self._route_retry_node(config, next_node, reasoning)
+            extra = self._reset_fact_retry_budget(values, next_node)
+            if failed_node == "novel_plan_finalize_node" and values.get("plan_generation"):
+                generation = dict(values["plan_generation"])
+                generation["final_validation_attempts"] = 0
+                extra["plan_generation"] = generation
+            await self._route_retry_node(config, next_node, reasoning, extra)
         elif values.get("current_chapter_content"):
             next_node, reasoning = _route(values)
             await self._route_retry_node(config, next_node, reasoning)
@@ -581,15 +687,44 @@ class NovelOrchestrator(AgentOrchestrator):
             next_node = str(next_nodes[0])
             reasoning = f"从 checkpoint 重试 {next_node}"
         else:
-            raise RetryableWorkflowError("当前没有可重试的工作流 checkpoint")
+            raise WorkflowCheckpointUnavailableError(
+                "当前没有可重试的工作流 checkpoint"
+            )
 
-        self.record_activity(
-            context,
-            thread_id,
-            active_node=next_node,
-            message=reasoning,
-        )
+        self.record_activity(context, thread_id, active_node=next_node, message=reasoning)
         return next_node
+
+    async def _recover_plan_repair_proposal(
+        self, config: dict[str, Any], values: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Recover metadata lost during setup, never resurrect an older author decision."""
+        run_id = values.get("workflow_run_id")
+        source = (values.get("plan_replan_request") or {}).get("repair_proposal_id")
+        protected = (
+            "author_mode", "novel_plan", "plan_generation", "plan_replan_request",
+            "current_chapter_index", "current_chapter_content", "proposal_versions",
+        )
+        if not run_id or not source:
+            raise StaleWorkflowDecisionError("节点修复缺少原运行或原提案标识")
+        async for snapshot in self._workflow.aget_state_history(config, limit=16):
+            prior = snapshot.values
+            if prior.get("workflow_run_id") != run_id:
+                break
+            proposal = prior.get("pending_proposal") or {}
+            if proposal.get("kind") != "novel_plan" or proposal.get("proposal_id") != source:
+                continue
+            if all(prior.get(key) == values.get(key) for key in protected):
+                return {"pending_proposal": deepcopy(proposal), "pending_proposal_decision": None}
+            break
+        raise StaleWorkflowDecisionError("原节点修复提案已变化或无法从同一运行恢复")
+
+    @staticmethod
+    def _automatic_review_node(state: Any, config: dict) -> str | None:
+        interrupted = any(getattr(task, "interrupts", ()) for task in getattr(state, "tasks", ()) or ())
+        next_nodes = tuple(getattr(state, "next", ()) or ())
+        if interrupted and config["configurable"].get("auto_mode") and next_nodes:
+            return str(next_nodes[0])
+        return None
 
     async def rewind_checkpoint(
         self,
@@ -655,7 +790,19 @@ class NovelOrchestrator(AgentOrchestrator):
         resume_value: Any,
         is_resume: bool,
         is_retry: bool,
+        is_restart: bool = False,
     ) -> Any:
+        if is_restart:
+            state = await self._workflow.aget_state(
+                self._make_config(context, thread_id, include_llm=False))
+            # Durable task writes can precede the next full checkpoint after a crash.
+            if not getattr(state, "values", {}) or not (
+                getattr(state, "next", ()) or getattr(state, "tasks", ())
+            ):
+                raise WorkflowCheckpointUnavailableError("No pending workflow checkpoint for restart")
+            if any(getattr(task, "interrupts", ()) for task in getattr(state, "tasks", ())):
+                raise WorkflowCheckpointUnavailableError("Interrupted checkpoint requires explicit review")
+            return None
         if is_retry:
             await self.prepare_retry_checkpoint(context, thread_id)
             return None
@@ -777,12 +924,13 @@ class NovelOrchestrator(AgentOrchestrator):
         is_resume: bool = False,
         is_retry: bool = False,
         command_id: str | None = None,
+        is_restart: bool = False,
     ) -> AsyncIterator[WorkflowEvent]:
         await self._ensure_workflow()
         message = "正在重试失败步骤" if is_retry else "正在恢复创作现场" if is_resume else "正在启动创作流程"
         self.record_activity(context, thread_id, message=message)
         payload = await self._stream_payload(
-            context, thread_id, input_data, resume_value, is_resume, is_retry
+            context, thread_id, input_data, resume_value, is_resume, is_retry, is_restart
         )
         sequence = 0
         async for mode, chunk in self._workflow.astream(
@@ -830,9 +978,8 @@ class NovelOrchestrator(AgentOrchestrator):
         self, context: TenantContext, thread_id: str
     ) -> dict[str, Any]:
         await self._ensure_workflow()
-        state = await self._workflow.aget_state(
-            self._make_config(context, thread_id, include_llm=False)
-        )
+        config = self._make_config(context, thread_id, include_llm=False)
+        state = await self._workflow.aget_state(config)
         values = getattr(state, "values", {}) or {}
         safe_values = {
             key: value for key, value in values.items() if key not in LARGE_STATE_FIELDS
@@ -840,6 +987,9 @@ class NovelOrchestrator(AgentOrchestrator):
         safe_values["has_current_chapter_content"] = bool(
             values.get("current_chapter_content")
         )
+        safe_values["reader_comprehension"] = (values.get("quality_gate") or {}).get("reader_comprehension")
+        # Prior prose is private review context and need not travel in UI snapshots.
+        safe_values.pop("reader_history", None)
         interrupts = []
         for task in getattr(state, "tasks", []) or []:
             interrupts.extend(
@@ -849,28 +999,48 @@ class NovelOrchestrator(AgentOrchestrator):
         execution = self.get_execution_snapshot(context, thread_id)
         if not execution.get("active_node") and next_nodes:
             execution["active_node"] = next_nodes[0]
-        last_activity = execution.get("last_activity_at")
-        stale = False
-        if self.is_executing(context, thread_id) and isinstance(last_activity, str):
-            try:
-                elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(last_activity)
-                stale = elapsed.total_seconds() > settings.WORKFLOW_TIMEOUT_SECONDS
-            except ValueError:
-                pass
-        execution["is_stale"] = stale
+        execution["is_stale"] = self._execution_is_stale(context, thread_id, execution)
         status = "running" if self.is_executing(context, thread_id) else "idle"
         if interrupts and status == "idle":
             status = "paused"
+        blocked_node = self._budget_pause_task_node(state) if status == "paused" else self._failed_task_node(state)
+        blocker = await checkpoint_budget_blocker(values, config, blocked_node) if status != "running" else None
+        interrupts = budget_pause_interrupts(interrupts, blocker)
+        if status != "running" and self.is_executing(context, thread_id):
+            status, blocker = "running", None
+            interrupts = []
+            execution = self.get_execution_snapshot(context, thread_id)
         return {
             "thread_id": thread_id,
             "status": status,
             "has_interrupt": bool(interrupts),
             "interrupts": interrupts,
             "next_nodes": next_nodes,
+            "has_pending_checkpoint": bool(getattr(state, "tasks", ())),
             "execution": execution,
             "server_time": datetime.now(timezone.utc).isoformat(),
             "state": safe_values,
+            "blocker": blocker,
         }
+
+    def _execution_is_stale(self, context: TenantContext, thread_id: str, execution: dict) -> bool:
+        last_activity = execution.get("last_activity_at")
+        if not self.is_executing(context, thread_id) or not isinstance(last_activity, str):
+            return False
+        try:
+            elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(last_activity)
+            return elapsed.total_seconds() > settings.WORKFLOW_TIMEOUT_SECONDS
+        except ValueError:
+            return False
+
+    @classmethod
+    def _budget_pause_task_node(cls, state: Any) -> str | None:
+        for task in getattr(state, "tasks", ()) or ():
+            values = cls._interrupt_values(getattr(task, "interrupts", ()))
+            if any(isinstance(value, dict) and value.get("action") == "creative_paused"
+                   and value.get("reason") == "budget_exhausted" for value in values):
+                return getattr(task, "name", None)
+        return None
 
     async def get_workflow_run_id(
         self, context: TenantContext, thread_id: str
@@ -882,6 +1052,41 @@ class NovelOrchestrator(AgentOrchestrator):
         )
         value = (getattr(state, "values", {}) or {}).get("workflow_run_id")
         return str(value) if value else None
+
+    async def get_plan_repair_input(
+        self, context: TenantContext, thread_id: str, request: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Only the current tenant-scoped checkpoint may supply a repair base."""
+        await self._ensure_workflow()
+        snapshot = await self._workflow.aget_state(
+            self._make_config(context, thread_id, include_llm=False)
+        )
+        values = getattr(snapshot, "values", {}) or {}
+        proposal = values.get("pending_proposal") or {}
+        plan = values.get("novel_plan") or {}
+        generation = values.get("plan_generation") or {}
+        from application.creative.plan_cross_layer_repair import initial_cross_layer_base, initial_cross_layer_intent
+        if initial_cross_layer_intent(request):
+            if not initial_cross_layer_base(values, request):
+                raise StaleWorkflowDecisionError("初始跨层修复提案或完成范围已变化，请刷新后重试")
+            return deepcopy({
+                "pending_proposal": proposal, "pending_proposal_decision": None,
+                "plan_generation": generation, "novel_plan": {},
+                "scale_contract": values.get("scale_contract"),
+                "current_chapter_index": 0,
+                "proposal_versions": values.get("proposal_versions") or {},
+            })
+        if (values.get("author_mode") != "autonomous_v1" or proposal.get("kind") != "novel_plan"
+                or proposal.get("proposal_id") != request["repair_proposal_id"]
+                or plan.get("version") != request["expected_version"]
+                or generation.get("expected_version") != request["expected_version"]):
+            raise StaleWorkflowDecisionError("节点修复提案或接受版本已变化，请刷新后重试")
+        return deepcopy({
+            "pending_proposal": proposal, "pending_proposal_decision": None,
+            "plan_generation": generation, "novel_plan": plan,
+            "current_chapter_index": values.get("current_chapter_index", 0),
+            "proposal_versions": values.get("proposal_versions") or {},
+        })
 
     async def get_workflow_schema_version(
         self, context: TenantContext, thread_id: str

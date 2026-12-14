@@ -10,8 +10,27 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from application.continuity import build_story_bible, related_character_cards
-from application.errors import QualityGateReviewRequired, RetryableWorkflowError
+from application.review_evidence import repair_goal_quotes
+from application.review_contract_rules import review_contract_rules, unmet_review_findings
+from application.editorial_facts import literal_count_issues
+from application.editorial_ledger import editorial_issues
+from application.editorial_review import advance_editorial, editorial_receipt_valid
+from application.reader_comprehension import (
+    reader_archive_ready, reader_findings, reader_receipt_valid, reader_review_required,
+    refresh_reader_history, review_reader,
+)
+from application.prompts.template_loader import render_prompt
+from application.errors import (
+    InvalidReviewDecisionError,
+    QualityGateReviewRequired,
+    RetryableWorkflowError,
+    StructuredOutputInvalidError,
+)
 from application.feature_policy import require_planning_v1
+from application.goal_contract import current_goal_contract, evaluate_goals, goal_prompt
+from application.fulfillment import (
+    PlanFulfillment, TacticalFulfillment, fulfillment_passes, normalize_fulfillment,
+)
 from application.prompts.reflection_prompts import (
     AGGREGATION_SCHEMA,
     CHUNK_REFLECTION_SCHEMA,
@@ -23,6 +42,7 @@ from application.prompts.reflection_prompts import (
     split_into_chunks,
 )
 from application.prompts.version import PROMPT_VERSION
+from application.prompts.revision_prompts import classify_revision_mode
 from application.proposals import (
     ReviewDecision,
     decide_proposal,
@@ -38,7 +58,6 @@ logger = logging.getLogger("uvicorn")
 REVIEW_CHUNK_THRESHOLD = 8000
 QUALITY_PASS_SCORE = 0.8
 MIN_EFFECTIVE_DENSITY = 70.0
-HARD_FAILURE_TYPES = {"logic", "power_system", "character", "consistency"}
 RUBRIC_FIELDS = (
     "causality", "continuity", "character", "scene_function", "voice",
     "prose_specificity", "ending_effect",
@@ -211,7 +230,9 @@ def _validate_reflection_metrics(result: dict) -> _ReflectionMetrics:
         fields = [".".join(str(part) for part in error["loc"]) for error in exc.errors()]
         logger.warning("【反思检查节点】评分字段格式无效 | 字段=%s", ",".join(fields))
         detail = ",".join(fields[:12])
-        raise RetryableWorkflowError(f"章节质量审读失败：评分字段格式无效 ({detail})") from exc
+        raise StructuredOutputInvalidError(
+            f"章节质量审读失败：评分字段格式无效 ({detail})"
+        ) from exc
 
 
 def _quality_score(metrics: _ReflectionMetrics) -> float:
@@ -279,18 +300,27 @@ async def _generate_valid_review(
     llm: LLMService, prompt: str, schema: dict[str, Any]
 ) -> dict:
     """Retry one business-contract failure with explicit scale feedback."""
-    last_error: RetryableWorkflowError | None = None
+    prompt += review_contract_rules(schema)
+    prompt += "\n" + render_prompt("reflection/copyediting_v2.txt", include_active_rules=False)
+    prompt += (
+        "\n【服务端输出契约】只返回一个完整 JSON 对象，必须包含以下所有字段及嵌套字段。"
+        "字段值应来自本次实际审读，不得为满足格式伪造通过。goal_checks 只能作为该对象的字段。"
+        + json.dumps(schema, ensure_ascii=False)
+    )
+    last_error: StructuredOutputInvalidError | None = None
     for attempt in range(2):
         result = await llm.structured_generate(
             prompt, schema, temperature=0.1, max_attempts=1
         )
         if not isinstance(result, dict) or not result:
-            last_error = RetryableWorkflowError("章节质量审读失败：模型未返回有效结果")
+            last_error = StructuredOutputInvalidError(
+                "章节质量审读失败：模型未返回有效结果"
+            )
         else:
             try:
                 _validate_reflection_metrics(result)
                 return result
-            except RetryableWorkflowError as exc:
+            except StructuredOutputInvalidError as exc:
                 last_error = exc
         if attempt == 0:
             prompt += (
@@ -298,7 +328,9 @@ async def _generate_valid_review(
                 f"score_scale 必须为整数 5，不得混用百分制或文本；错误：{last_error}。"
                 "只重新输出完整 JSON。"
             )
-    raise last_error or RetryableWorkflowError("章节质量审读失败：结果无效")
+    raise last_error or StructuredOutputInvalidError(
+        "章节质量审读失败：结果无效"
+    )
 
 
 def _merge_issues(primary: object, chunks: list[dict]) -> list[dict]:
@@ -324,24 +356,36 @@ async def _review_content(
             content, context["chapter_outline"], context["main_characters"],
             context["memory_context"], len(content), context["story_bible"], previous,
             context["novel_type"], context["creative_brief"],
-        ) + build_score_contract()
-        result = await _generate_valid_review(llm, prompt, REFLECTION_SCHEMA)
+        ) + build_score_contract() + goal_prompt(context["chapter_outline"].get("goal_contract"))
+        schema = _goal_review_schema(REFLECTION_SCHEMA, context)
+        result = await _generate_valid_review(llm, prompt, schema)
     else:
         chunks = await _review_chunks(llm, content, context)
         prompt = build_aggregation_prompt(
             chunks, content, context["chapter_outline"], context["main_characters"],
             context["memory_context"], len(content), context["story_bible"], previous,
             context["novel_type"], context["creative_brief"],
-        ) + build_score_contract()
-        result = await _generate_valid_review(llm, prompt, AGGREGATION_SCHEMA)
+        ) + build_score_contract() + goal_prompt(context["chapter_outline"].get("goal_contract"))
+        schema = _goal_review_schema(AGGREGATION_SCHEMA, context)
+        result = await _generate_valid_review(llm, prompt, schema)
         result["issues"] = _merge_issues(result.get("issues"), chunks)
-    return result
+    return await repair_goal_quotes(
+        llm, result, content, context["chapter_outline"].get("goal_contract"),
+    )
 
 
-def _quality_gate(result: dict, content: str) -> tuple[dict, list[dict]]:
+def _goal_review_schema(schema: dict, context: dict) -> dict:
+    if not context["chapter_outline"].get("goal_contract"):
+        return schema
+    return {**schema, "goal_checks": "array"}
+
+
+def _quality_gate(result: dict, content: str, *, require_fulfillment: bool = False) -> tuple[dict, list[dict]]:
     metrics = _validate_reflection_metrics(result)
     audit = _rubric_audit(result, metrics.score_scale)
-    issues = _annotate_issues(_normalize_issues(result.get("issues")), content)
+    issues = _annotate_issues(
+        _normalize_issues(result.get("issues")) + literal_count_issues(content), content,
+    )
     score = _quality_score(metrics)
     hard_failures = result.get("hard_failures", [])
     if not isinstance(hard_failures, list):
@@ -351,7 +395,7 @@ def _quality_gate(result: dict, content: str) -> tuple[dict, list[dict]]:
         issue for issue in issues
         if issue["priority_action"] == "must_fix" and not issue["issue_resolved"] and issue["evidence_valid"]
     ]
-    hard = any(issue["issue_id"] in hard_ids or issue.get("type") in HARD_FAILURE_TYPES for issue in blocking)
+    hard = classify_revision_mode(blocking) == "refactor"
     words = metrics.word_count_analysis
     passed = score >= QUALITY_PASS_SCORE and words.effective_density >= MIN_EFFECTIVE_DENSITY
     passed = passed and words.is_valid_word_count and not blocking
@@ -370,43 +414,29 @@ def _quality_gate(result: dict, content: str) -> tuple[dict, list[dict]]:
         "tactical_fulfillment": _tactical_fulfillment(result),
         **audit,
     }
+    if require_fulfillment and not fulfillment_passes(gate["plan_fulfillment"], gate["tactical_fulfillment"]):
+        if gate["decision"] == "pass":
+            gate["decision"] = "human_review"
+        gate["fulfillment_review_required"] = True
     return gate, issues
 
 
 def _plan_fulfillment(result: dict[str, Any]) -> dict[str, Any]:
-    value = result.get("plan_fulfillment")
-    supplied = dict(value) if isinstance(value, dict) else {}
-    defaults = {
-        "must_happen_covered": [],
-        "missing_required_events": [],
-        "state_delta_fulfilled": True,
-        "deferred_items": [],
-        "volume_boundary_breached": False,
-        "core_arc_breached": False,
-        "ending_contract_breached": False,
-        "scale_change_required": False,
-        "notes": "",
-    }
-    return {**defaults, **supplied}
+    return normalize_fulfillment(result.get("plan_fulfillment"), PlanFulfillment)
 
 
 def _tactical_fulfillment(result: dict[str, Any]) -> dict[str, Any]:
-    value = result.get("tactical_fulfillment")
-    supplied = dict(value) if isinstance(value, dict) else {}
-    defaults = {
-        "tactical_goal_fulfilled": True,
-        "approach_followed": True,
-        "exit_hook_established": True,
-        "deviations": [],
-        "notes": "",
-    }
-    return {**defaults, **supplied}
+    return normalize_fulfillment(result.get("tactical_fulfillment"), TacticalFulfillment)
 
 
 def _choice_command(
     decision: ReviewDecision, issues: list[dict], gate: dict
 ) -> Command:
     if decision.action == "accept":
+        if gate.get("reader_review_required"):
+            raise InvalidReviewDecisionError("读者理解验收未通过，请修订开场或重新审读")
+        if gate.get("goal_review_required"):
+            raise InvalidReviewDecisionError("目标验收未通过，请补足证据或修订正文；接受质量缺点不能变更目标")
         return Command(
             goto="persist_node",
             update={
@@ -450,6 +480,10 @@ def _review_payload(action: str, state: NovelAgentState, gate: dict, issues: lis
     message = "质量证据与分项评分不一致，请人工复核" if needs_evidence else "质量闸门未通过，请审阅证据后决定"
     if exhausted:
         message = "自动修订已达上限，请人工决定接受、重写或继续修订"
+    if gate.get("fulfillment_review_required"):
+        message = "计划兑现未确认或存在偏差，章节尚未归档，请核对本章要求后决定"
+    if gate.get("goal_review_required"):
+        message = "原始目标验收未通过，请按未满足项修订或重新审读，不能直接接受归档"
     return {
         "action": action,
         "message": message,
@@ -482,6 +516,7 @@ def _direct_rewrite_revision(gate: dict, issues: list[dict]) -> Command:
     instruction = "本章质量门禁未通过且缺少可安全局修的原文证据，请进行全文质量重构。"
     if focus:
         instruction += f"优先提升：{focus}。"
+    instruction += unmet_review_findings(gate)
     return Command(
         goto="revision_node",
         update={
@@ -493,6 +528,7 @@ def _direct_rewrite_revision(gate: dict, issues: list[dict]) -> Command:
 
 
 def _review_context(state: NovelAgentState) -> tuple[str, dict[str, Any]]:
+    current_goal_contract(state)
     content = str(state.get("current_chapter_content") or "")
     outlines = state.get("chapter_outlines") or []
     outline = outlines[-1] if outlines and isinstance(outlines[-1], dict) else {}
@@ -526,7 +562,9 @@ def _reflection_proposal(
 
 
 def _unavailable_proposal(state: NovelAgentState, reason: str) -> Command:
-    payload = {"status": "unavailable", "reason": reason}
+    payload: dict[str, Any] = {"status": "unavailable", "reason": reason}
+    if current_goal_contract(state):
+        payload["goal_review_required"] = True
     update = proposal_update(
         state, "reflection", payload, state.get("current_chapter_index", 0) + 1
     )
@@ -541,7 +579,7 @@ def _manual_action(auto_mode: bool, gate: dict) -> str:
 
 async def reflection_node(
     state: NovelAgentState, config: RunnableConfig
-) -> Command[Literal["persist_node", "revision_node", "reflection_review_node"]]:
+) -> Command[Literal["persist_node", "revision_node", "reflection_review_node", "reflection_node"]]:
     """Generate one quality result; manual decisions run in a separate node."""
     await require_planning_v1(
         config,
@@ -557,14 +595,83 @@ async def reflection_node(
         "status", {"status": "started", "message": "正在执行章节质量审读"},
         "reflection_node",
     )
+    from application.archive_metrics import refresh_archived_word_counts
+    state = await refresh_archived_word_counts(state, config)
+    state = await refresh_reader_history(state, config)
     content, context = _review_context(state)
+    if (reader_review_required(state)
+            and not reader_receipt_valid(state.get("reader_comprehension_receipt"), state, content)):
+        try:
+            receipt = await review_reader(llm, state, content)
+        except StructuredOutputInvalidError as exc:
+            from application.errors import AutomaticRecoveryExhausted
+            raise AutomaticRecoveryExhausted(
+                "读者验收报告纠正一次后仍无效，正文已保留，未归档：" + str(exc)) from exc
+        return Command(goto="reflection_node", update={
+            "reader_comprehension_receipt": receipt, "reader_history": state.get("reader_history"),
+        })
     try:
+        if (state.get("author_mode") == "autonomous_v1"
+                and not editorial_receipt_valid(state.get("creative_editorial_review"), content)):
+            receipt = await _bounded_editorial(llm, content, state.get("creative_editorial_review"), config)
+            return Command(goto="reflection_node", update={"creative_editorial_review": receipt})
         result = await _review_content(llm, content, context, state.get("reflection_issues", []))
     except RetryableWorkflowError as exc:
         if config["configurable"].get("direct_rewrite", False):
             raise QualityGateReviewRequired(str(exc)) from exc
-        return _unavailable_proposal(state, str(exc))
-    gate, issues = _quality_gate(result, content)
+        return _keep_editorial(_unavailable_proposal(state, str(exc)), state)
+    return _keep_editorial(_finish_review(state, config, result, content, chapter), state)
+
+
+async def _bounded_editorial(llm: LLMService, content: str, cached: Any, config: RunnableConfig) -> dict:
+    try:
+        return await advance_editorial(llm, content, cached)
+    except StructuredOutputInvalidError as exc:
+        if config["configurable"].get("_repair_progress_policy"):
+            from application.creative.errors import CreativePause
+
+            raise CreativePause("editorial_evidence_invalid",
+                "两份审读报告未满足证据契约，保留正文和历史消耗，停止整轮重复审读：" + str(exc)) from exc
+        raise
+
+
+def _keep_editorial(command: Command, state: NovelAgentState) -> Command:
+    if state.get("author_mode") != "autonomous_v1" and not reader_review_required(state):
+        return command
+    return Command(goto=command.goto, update={
+        **(command.update or {}), "creative_editorial_review": state.get("creative_editorial_review"),
+        "reader_comprehension_receipt": state.get("reader_comprehension_receipt"),
+        "reader_history": state.get("reader_history"),
+    })
+
+
+def _finish_review(state: NovelAgentState, config: RunnableConfig, result: dict,
+                   content: str, chapter: int) -> Command:
+    if reader_review_required(state):
+        result = {**result, "issues": _normalize_issues(result.get("issues")) + reader_findings(state, content)}
+    receipt = state.get("creative_editorial_review")
+    if state.get("author_mode") == "autonomous_v1" and receipt:
+        findings = editorial_issues(receipt["report"], content)
+        result = {**result, "issues": _normalize_issues(result.get("issues")) + findings}
+        hard = result.get("hard_failures")
+        result["hard_failures"] = (hard if isinstance(hard, list) else []) + [
+            row["issue_id"] for row in findings if row["priority_action"] == "must_fix"]
+    gate, issues = _quality_gate(
+        result, content, require_fulfillment=int(state.get("workflow_schema_version") or 2) >= 5,
+    )
+    _apply_goal_gate(state, result, content, gate)
+    if reader_review_required(state):
+        receipt = state.get("reader_comprehension_receipt") or {}
+        ready = reader_archive_ready(state, content)
+        gate["reader_comprehension"] = {
+            "status": "passed" if ready else "failed", "source": "simulated_reader",
+            "report": receipt.get("report", {}), "body_sha256": receipt.get("body_sha256"),
+        }
+        if not ready:
+            gate["reader_review_required"] = True
+            gate["hard_failures"] = sorted(set(gate["hard_failures"]) | {"reader_comprehension"})
+            if gate["decision"] == "pass":
+                gate["decision"] = "human_review"
     gate["chapter_number"] = chapter
     logger.info("【反思检查节点】评分审计 | scale=%s raw=%s", gate.get("source_score_scale"), gate.get("raw_rubric_scores"))
     emit_workflow_event(
@@ -583,15 +690,106 @@ async def reflection_node(
     return _route_quality_result(state, config, gate, issues)
 
 
+def _apply_goal_gate(state: dict, result: dict, content: str, gate: dict) -> None:
+    report = evaluate_goals(state, result, content)
+    if not report:
+        return
+    gate["goal_acceptance"] = report
+    gate["word_count_analysis"]["total_count"] = len(content)
+    if report["status"] != "passed":
+        failures = [check for check in report["checks"] if check["status"] != "passed"]
+        gate["goal_evidence_only"] = (gate["decision"] == "pass" and not gate.get("hard_failures")
+            and bool(failures) and all(check.get("evidence_format_only") for check in failures))
+        gate["decision"] = "human_review"
+        gate["goal_review_required"] = True
+
+
+def _automatic_quality_revision(state: NovelAgentState, config: RunnableConfig, gate: dict, issues: list[dict]) -> Command:
+    from application.automatic_recovery import quality_revision_update
+    from application.creative.progress_repair import progress_repair_command, repair_gate_eligible
+
+    values = config["configurable"]
+    policy = values.get("_repair_progress_policy")
+    reviewed = {**gate, "issues": issues}
+    contract = current_goal_contract(state)
+    if policy and contract and repair_gate_eligible(reviewed, state.get("current_chapter_content") or "", contract):
+        return progress_repair_command(state, reviewed, policy, available=values.get("_repair_progress_capacity", 0))
+    maximum = config["configurable"].get("max_reflection_loops", 5)
+    budget = quality_revision_update(state, maximum)
+    command = _direct_rewrite_revision(gate, issues) if gate["decision"] == "human_review" else _choice_command(
+        ReviewDecision("revise"), issues, gate
+    )
+    return Command(goto=command.goto, update={
+        **command.update, **budget, "pending_proposal": None, "pending_proposal_decision": None,
+    })
+
+
+def _allow_nonblocking_auto_fulfillment(gate: dict, config: RunnableConfig) -> None:
+    """自动模式下仅低风险兑现偏差不阻塞归档，目标失败仍必须停下。"""
+    values = config["configurable"]
+    if not values.get("auto_mode") or gate.get("goal_review_required") or gate.get("reader_review_required"):
+        return
+    words = gate.get("word_count_analysis") or {}
+    if (words.get("is_valid_word_count") is not True
+            or words.get("effective_density", 0) < MIN_EFFECTIVE_DENSITY
+            or gate.get("score", 0) < QUALITY_PASS_SCORE):
+        return
+    if not gate.get("fulfillment_review_required") or gate.get("hard_failures"):
+        return
+    plan = gate.get("plan_fulfillment", {})
+    tactical = gate.get("tactical_fulfillment", {})
+    if plan.get("status") != "reviewed" or tactical.get("status") != "reviewed":
+        return
+    if plan.get("missing_required_events") or plan.get("deferred_items"):
+        return
+    if any(plan.get(field) for field in (
+        "volume_boundary_breached", "core_arc_breached",
+        "ending_contract_breached", "scale_change_required",
+    )):
+        return
+    if not all(tactical.get(field) is True for field in (
+        "tactical_goal_fulfilled", "approach_followed", "exit_hook_established",
+    )):
+        return
+    gate.pop("fulfillment_review_required", None)
+    if gate.get("decision") == "human_review":
+        gate["decision"] = "pass"
+
+
 def _route_quality_result(
     state: NovelAgentState, config: RunnableConfig, gate: dict, issues: list[dict]
 ) -> Command:
     values = config["configurable"]
     attempts = state.get("revision_attempts", 0)
     maximum = values.get("max_reflection_loops", 5)
-    if values.get("auto_mode", False) and gate["decision"] in {"patch", "refactor"} and attempts < maximum:
-        return _choice_command(ReviewDecision("revise"), issues, gate)
+    if values.get("auto_mode", False) and not values.get("direct_rewrite", False):
+        if gate.get("goal_evidence_only"):
+            from application.automatic_recovery import recovery_update
+
+            return Command(goto="reflection_node", update={
+                **recovery_update(state, "目标引文", maximum=2),
+                "quality_gate": gate, "reflection_issues": issues,
+                "pending_proposal": None, "pending_proposal_decision": None,
+            })
+        previous_decision = gate["decision"]
+        _allow_nonblocking_auto_fulfillment(gate, config)
+        if gate["decision"] != previous_decision:
+            emit_workflow_event(
+                "quality", {**gate, "issues": issues, "attempt": attempts}, "reflection_node",
+            )
+        if gate.get("decision") == "pass":
+            return Command(
+                goto="persist_node",
+                update={
+                    "quality_gate": gate,
+                    "quality_results": [gate],
+                    "reflection_issues": issues,
+                },
+            )
+        return _automatic_quality_revision(state, config, gate, issues)
     if values.get("direct_rewrite", False):
+        if gate.get("fulfillment_review_required"):
+            raise QualityGateReviewRequired("计划兑现尚未确认，章节未归档，请重新审阅")
         if attempts < maximum:
             return _direct_rewrite_revision(gate, issues)
         raise QualityGateReviewRequired("章节重写已达到自动修订上限，且仍未通过质量门禁")
@@ -657,6 +855,15 @@ async def reflection_review_node(
     chapter = state.get("current_chapter_index", 0) + 1
     proposal = require_proposal(state, "reflection", chapter)
     payload = proposal["payload"] if isinstance(proposal["payload"], dict) else {}
+    if config["configurable"].get("auto_mode", False):
+        if payload.get("status") == "unavailable":
+            from application.automatic_recovery import recovery_update
+
+            return Command(goto="reflection_node", update={
+                **recovery_update(state, "审读重试"),
+                "pending_proposal": None, "pending_proposal_decision": None,
+            })
+        return _automatic_quality_revision(state, config, payload["gate"], payload["issues"])
     if payload.get("status") == "unavailable":
         fields = {
             "action": "quality_review_unavailable",
@@ -668,6 +875,14 @@ async def reflection_review_node(
     decision = decide_proposal(
         state, proposal, config, force_human=True, **fields
     )
+    if current_goal_contract(state) and decision.action == "accept":
+        from application.goal_contract import require_goal_acceptance
+
+        reviewed_state = {**state, "quality_gate": payload.get("gate", {})}
+        if not require_goal_acceptance(reviewed_state, str(state.get("current_chapter_content") or "")):
+            raise InvalidReviewDecisionError("当前正文缺少有效的目标验收，不能接受归档")
+    if decision.action == "revise" and decision.instruction in {"retry", "regenerate_review"}:
+        return Command(goto="reflection_node", update={"pending_proposal": None, "pending_proposal_decision": None})
     if payload.get("status") == "unavailable":
         return _unavailable_choice(
             decision, str(payload.get("reason") or ""), chapter

@@ -33,6 +33,11 @@ class Settings(BaseSettings):
 
     DEFAULT_LLM_PROVIDER: Literal["deepseek", "openai", "anthropic"] = "deepseek"
     DEFAULT_MODEL_NAME: str = "deepseek-chat"
+    WRITER_LLM_PROVIDER: Literal["deepseek", "openai", "anthropic"] | None = None
+    WRITER_MODEL_NAME: str | None = None
+    WRITER_TEMPERATURE: float = 0.85
+    ALLOW_WORD_COUNT_PADDING: bool = False
+    DE_AI_POLISH_ENABLED: bool = False
     OPENAI_API_KEY: str | None = None
     OPENAI_BASE_URL: str | None = None
     OPENAI_MODEL: str = "gpt-4o"
@@ -42,13 +47,25 @@ class Settings(BaseSettings):
     DEEPSEEK_MODEL: str = "deepseek-chat"
     LLM_TIMEOUT_SECONDS: float = 180.0
     LLM_MAX_RETRIES: int = 0
-    WORKFLOW_TIMEOUT_SECONDS: float = 600.0
+    WORKFLOW_NODE_TIMEOUT_SECONDS: float = 900.0
+    WORKFLOW_BACKGROUND_NODE_TIMEOUT_SECONDS: float = 900.0
+    WORKFLOW_TIMEOUT_SECONDS: float = 1800.0
+    WORKFLOW_BACKGROUND_TIMEOUT_SECONDS: float = 86400.0
+    WORKFLOW_GENERATION_PAUSED: bool = False
+    CONVERSATION_WORKBENCH_ENABLED: bool = True
+    FACT_REVIEW_MODE: Literal["standard", "human_only"] = "standard"
     SSE_HEARTBEAT_SECONDS: float = 15.0
     WORKFLOW_IDEMPOTENCY_REQUIRED: bool = False
     WORKFLOW_AUTO_RETRY_ENABLED: bool = False
     WORKFLOW_REVIEW_V3_ENABLED: bool = False
     NOVEL_PLANNING_V1_ENABLED: bool = False
     ADAPTIVE_COMPACTION_ENABLED: bool = False
+    AUTONOMOUS_AUTHOR_ENABLED: bool = False
+    TAVILY_API_KEY: str | None = None
+    RESEARCH_LIBRARY_ENABLED: bool = False
+    RESEARCH_LIBRARY_BASE_URL: str | None = None
+    RESEARCH_LIBRARY_TOKEN: str | None = None
+    RESEARCH_LIBRARY_TIMEOUT_SECONDS: float = 10.0
 
     AGENT_MAX_CONTEXT_TOKENS: int = 128000
     MAX_TOOL_OUTPUT_CHARS: int = 10000
@@ -57,6 +74,8 @@ class Settings(BaseSettings):
     MIN_CHAPTER_WORDS: int = 3000
     MAX_CHAPTER_WORDS: int = 7000
     LANGGRAPH_CHECKPOINTER_URI: str | None = None
+    PROMPT_ROOT: str | None = None
+    GENRE_PROFILE_ROOT: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -79,10 +98,18 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_limits(self) -> "Settings":
-        if self.LLM_TIMEOUT_SECONDS <= 0 or self.WORKFLOW_TIMEOUT_SECONDS <= 0:
+        if any(value <= 0 for value in (
+            self.LLM_TIMEOUT_SECONDS,
+            self.WORKFLOW_NODE_TIMEOUT_SECONDS,
+            self.WORKFLOW_BACKGROUND_NODE_TIMEOUT_SECONDS,
+            self.WORKFLOW_TIMEOUT_SECONDS,
+            self.WORKFLOW_BACKGROUND_TIMEOUT_SECONDS,
+        )):
             raise ValueError("Timeout values must be positive")
         if not 0 <= self.LLM_MAX_RETRIES <= 5:
             raise ValueError("LLM_MAX_RETRIES must be between 0 and 5")
+        if not 0.0 <= self.WRITER_TEMPERATURE <= 2.0:
+            raise ValueError("WRITER_TEMPERATURE must be between 0 and 2")
         if self.ACCESS_TOKEN_MINUTES <= 0 or self.REFRESH_TOKEN_DAYS <= 0:
             raise ValueError("Token lifetime values must be positive")
         if self.ENVIRONMENT == "production" and len(self.JWT_SECRET) < 32:

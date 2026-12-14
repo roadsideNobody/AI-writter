@@ -31,6 +31,7 @@ from infrastructure.database.identity_repository import (
     QuotaExceededError,
 )
 from infrastructure.database.repository import PostgresNovelRepository
+from infrastructure.database.story_fact_repository import PostgresStoryFactRepository
 from service.entities.identity import TenantContext
 from service.entities.novel import Novel
 from service.ports.workflow_command_store import WorkflowCommandStore
@@ -39,6 +40,8 @@ from service.value_objects.novel_type import NovelType
 from service.value_objects.outline import Outline
 from service.value_objects.novel_plan import NovelPlan, ScaleContract, planning_options
 from service.value_objects.progress import Progress
+from service.value_objects.creative import AuthorConfiguration
+from application.creative.errors import CreativeConflict, CreativePause
 from service.value_objects.tactical_plan import TacticalWindow
 
 router = APIRouter()
@@ -77,6 +80,7 @@ class NovelCreateRequest(BaseModel):
     novel_type: str
     title: str | None = None
     summary: str | None = None
+    author_config: AuthorConfiguration | None = None
     total_outline: dict[str, Any] | None = None
     planning: NovelPlanningInput | None = None
 
@@ -136,6 +140,7 @@ class ChapterResponse(BaseModel):
         "passed", "accepted_with_issues", "accepted_unreviewed", "unknown"
     ] = Field(default="unknown", description="章节质量审读状态")
     quality_score: float | None = Field(default=None, description="章节质量综合分")
+    reader_comprehension: dict[str, Any] | None = None
 
 
 class ChapterUpdateRequest(BaseModel):
@@ -178,7 +183,7 @@ def _novel_response(novel: Novel) -> NovelResponse:
 
 
 def _chapter_response(
-    chapter: Any, checkpoint_status: str | None = None
+    chapter: Any, checkpoint_status: str | None = None, *, reader_history: list | None = None
 ) -> ChapterDetailResponse:
     return ChapterDetailResponse(
         id=str(chapter.id),
@@ -190,11 +195,11 @@ def _chapter_response(
         version=chapter.version,
         updated_at=chapter.updated_at,
         checkpoint_status=checkpoint_status,
-        **_chapter_review_fields(chapter),
+        **_chapter_review_fields(chapter, reader_history=reader_history),
     )
 
 
-def _chapter_review_fields(chapter: Any) -> dict[str, Any]:
+def _chapter_review_fields(chapter: Any, *, reader_history: list | None = None) -> dict[str, Any]:
     decision = chapter.user_decision if isinstance(chapter.user_decision, dict) else {}
     valid_statuses = {
         "passed", "accepted_with_issues", "accepted_unreviewed", "unknown",
@@ -203,6 +208,14 @@ def _chapter_review_fields(chapter: Any) -> dict[str, Any]:
     if status == "pass":
         status = "passed"
     score = decision.get("quality_score")
+    receipt = decision.get("reader_comprehension")
+    from application.reader_comprehension import archived_reader_receipt_valid
+    index = getattr(chapter, "chapter_index", (receipt or {}).get("chapter_number", 1) - 1) if isinstance(receipt, dict) else 0
+    state = {"reader_quality_version": 1, "current_chapter_index": index,
+             "reader_history": reader_history or []}
+    if ((index > 0 and reader_history is None) or not archived_reader_receipt_valid(
+        receipt, state, str(getattr(chapter, "content", "") or ""))):
+        receipt = None
     return {
         "review_status": status if status in valid_statuses else "unknown",
         "quality_score": (
@@ -210,6 +223,7 @@ def _chapter_review_fields(chapter: Any) -> dict[str, Any]:
             if isinstance(score, (int, float)) and not isinstance(score, bool)
             else None
         ),
+        "reader_comprehension": receipt,
     }
 
 
@@ -234,13 +248,15 @@ async def create_novel(
     payload: NovelCreateRequest,
     context: TenantContext = Depends(get_tenant_context),
     repo: PostgresNovelRepository = Depends(get_repository),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     try:
         valid_type = NovelType(payload.novel_type)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="无效的小说类型") from exc
     outline, progress = _creation_outline_and_progress(payload)
-    novel_id = uuid4()
+    command = _creation_command(payload, idempotency_key)
+    novel_id = uuid5(context.tenant_id, "creative:create:" + idempotency_key) if command else uuid4()
     novel = Novel(
         id=novel_id,
         tenant_id=context.tenant_id,
@@ -254,12 +270,27 @@ async def create_novel(
         created_at=datetime.now(),
         updated_at=datetime.now(),
     )
-    saved = await repo.save(_tenant_id(context), novel)
+    try:
+        saved = await repo.save(_tenant_id(context), novel, creation_command=command) if command else await repo.save(_tenant_id(context), novel)
+    except CreativePause as exc:
+        raise HTTPException(status_code=409, detail={"code": exc.reason, "message": str(exc)}) from exc
+    except CreativeConflict as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
         "novel_id": str(saved.id),
         "thread_id": novel.thread_id,
         "status": "created",
     }
+
+
+def _creation_command(payload, key):
+    if payload.author_config is None:
+        return None
+    if not isinstance(key, str) or not key or len(key) > 128:
+        raise HTTPException(422, "自主新书创建必须提供Idempotency-Key")
+    return {"key": key, "payload": {"operation": "create", **payload.model_dump(mode="json")}}
 
 
 @router.get("", response_model=list[NovelResponse])
@@ -297,7 +328,18 @@ async def get_novel(
     novel = await repo.find_by_id(_tenant_id(context), novel_id)
     if novel is None:
         raise HTTPException(status_code=404, detail="小说不存在")
+    await _overlay_creative_status(repo, context, novel)
     return _novel_response(novel)
+
+
+async def _overlay_creative_status(repo, context, novel):
+    """正文进度和创作后处理分开显示，末章后处理失败仍可恢复。"""
+    if not novel.total_outline or not novel.total_outline.author_config:
+        return
+    from infrastructure.database.creative_repository import PostgresCreativeRepository
+    session = await PostgresCreativeRepository(repo.async_session).get_session(_tenant_id(context), str(novel.id))
+    if session and session["stage"].startswith("postprocess:"):
+        novel.progress.status = "postprocess_pending"
 
 
 @router.get("/{novel_id}/plan", response_model=dict[str, Any] | None)
@@ -378,6 +420,7 @@ async def get_progress(
     novel = await repo.find_by_id(_tenant_id(context), novel_id)
     if novel is None:
         raise HTTPException(status_code=404, detail="小说不存在")
+    await _overlay_creative_status(repo, context, novel)
     progress = novel.progress or Progress()
     plan = await repo.get_latest_plan(_tenant_id(context), novel_id)
     tactical = await repo.get_latest_tactical_plan(_tenant_id(context), novel_id)
@@ -406,7 +449,13 @@ async def get_chapter(
     chapter = await repo.find_chapter_by_id(_tenant_id(context), chapter_id)
     if chapter is None or str(chapter.novel_id) != novel_id:
         raise HTTPException(status_code=404, detail="章节不存在")
-    return _chapter_response(chapter)
+    history = None
+    if chapter.chapter_index in (1, 2) and (chapter.user_decision or {}).get("reader_comprehension"):
+        novel = await repo.find_by_id_with_chapters(_tenant_id(context), novel_id)
+        if novel is not None:
+            history = [{"chapter_index": row.chapter_index, "content": row.content, "status": row.status}
+                       for row in novel.chapters if row.chapter_index < chapter.chapter_index]
+    return _chapter_response(chapter, reader_history=history)
 
 
 @router.put("/{novel_id}/chapters/{chapter_id}", response_model=ChapterDetailResponse)
@@ -479,6 +528,8 @@ def _rewrite_config(
             "tenant_id": _tenant_id(context),
             "tenant_context": context,
             "novel_repository": repo,
+            "story_fact_repository": PostgresStoryFactRepository(repo.async_session)
+            if isinstance(repo, PostgresNovelRepository) else None,
             "memory_service": request.app.state.memory_service,
             "quota_service": quota,
             "quota_operation_pre_reserved": True,
@@ -517,6 +568,7 @@ def _rewrite_state(
         "current_chapter_index": chapter.chapter_index,
         "chapter_outlines": [chapter.outline or {}],
         "total_outline": total_outline,
+        "reader_quality_version": total_outline.get("reader_quality_version", 0),
         "memory_context": memory_context,
         "current_chapter_content": "",
         "workflow_run_id": workflow_run_id,
@@ -537,7 +589,9 @@ async def _generate_rewritten_chapter(
         raise HTTPException(status_code=500, detail="章节内容生成失败")
 
     node_name = "reflection_node"
-    for _ in range(REWRITE_MAX_NODE_STEPS):
+    steps = REWRITE_MAX_NODE_STEPS + (
+        REWRITE_MAX_REVISION_ATTEMPTS + 1 if state.get("reader_quality_version") == 1 else 0)
+    for _ in range(steps):
         if node_name == "persist_node":
             state[_REWRITE_PERSISTENCE_STARTED] = True
         try:
@@ -547,14 +601,15 @@ async def _generate_rewritten_chapter(
                 status_code=422,
                 detail={"code": "quality_gate_not_met", "message": str(exc)},
             ) from exc
-        if node_name == "persist_node":
+        if node_name == "persist_node" and goto in {"progress_check_node", "plan_reconciliation_node"}:
             if state.get("novel_plan"):
                 await _run_rewrite_node("plan_reconciliation_node", state, config)
                 await _mark_rewrite_continuity_stale(config)
             return state
         allowed = {
-            "reflection_node": {"persist_node", "revision_node"},
+            "reflection_node": {"persist_node", "revision_node", "reflection_node"},
             "revision_node": {"reflection_node"},
+            "persist_node": {"reflection_node"},
         }
         if goto not in allowed[node_name]:
             raise HTTPException(status_code=500, detail="章节重写流程返回了无效状态")
@@ -608,6 +663,10 @@ async def _load_rewrite_target(
         raise HTTPException(status_code=404, detail="章节不存在")
     if not chapter.outline:
         raise HTTPException(status_code=400, detail="该章节没有细纲数据，无法重写")
+    outline = novel.total_outline
+    if outline and (outline.get("author_config") if isinstance(outline, dict) else outline.author_config):
+        raise HTTPException(409, detail={"code": "autonomous_archive_locked",
+                                       "message": "自主模式禁止AI追溯重写归档章节，请使用隔离实验或明确的人工编辑"})
     return chapter, novel
 
 
@@ -748,6 +807,7 @@ def _creation_outline_and_progress(
     payload: NovelCreateRequest,
 ) -> tuple[Outline | None, Progress]:
     outline_data = dict(payload.total_outline or {})
+    outline_data["reader_quality_version"] = 1
     contract = payload.planning.to_contract() if payload.planning else None
     if contract is None:
         total = int(outline_data.get("total_chapters", 0) or 0)
@@ -768,6 +828,12 @@ def _creation_outline_and_progress(
             total_chapters=contract.target_chapters,
             scale=contract.to_dict(),
         )
+    if payload.author_config:
+        if contract is None:
+            raise HTTPException(status_code=422, detail="自主作家模式必须指定创作规模")
+        outline_data["author_config"] = payload.author_config.model_dump(mode="json")
+    elif outline_data.get("author_config"):
+        raise HTTPException(status_code=422, detail="自主模式配置必须通过author_config字段提交")
     outline = Outline(**outline_data) if outline_data else None
     return outline, Progress(
         total_chapters=contract.target_chapters if contract else 0,
@@ -925,6 +991,8 @@ async def rewrite_chapter(
     repo: PostgresNovelRepository = Depends(get_repository),
     store: WorkflowCommandStore = Depends(get_workflow_command_store),
 ) -> ChapterDetailResponse:
+    from api.generation_policy import ensure_generation_enabled
+    ensure_generation_enabled()
     command = await claim_command(store, context, novel_id, idempotency_key)
     try:
         return await _execute_rewrite_command(

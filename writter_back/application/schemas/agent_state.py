@@ -9,7 +9,9 @@ class PendingProposal(TypedDict):
 
     proposal_id: str
     kind: Literal[
+        "fact_review",
         "creative_brief",
+        "genre_strategy",
         "character_design",
         "title",
         "summary",
@@ -28,6 +30,19 @@ class PendingProposal(TypedDict):
 
 class NovelAgentState(TypedDict):
     """LangGraph Agent 状态 - 整个小说创作流程的共享状态"""
+    author_mode: Optional[str]
+    author_config: Optional[Dict]
+    creative_session_id: Optional[str]
+    creative_schema_version: Optional[int]
+    creative_stage: Optional[str]
+    creative_selection_id: Optional[str]
+    creative_narrative_mode: Optional[str]
+    creative_decision_for_chapter: Optional[int]
+    creative_postprocessed_through: Optional[int]
+    creative_editorial_review: Optional[Dict]  # 可信正文及提示词版本绑定的审读回执
+    reader_quality_version: Optional[int]
+    reader_comprehension_receipt: Optional[Dict]
+    reader_history: Optional[List[Dict]]
     
     # ========== 用户输入区（由用户通过interrupt提供） ==========
     novel_type: str                          # 小说类型（强制用户输入，无AI fallback）
@@ -38,8 +53,20 @@ class NovelAgentState(TypedDict):
     scale_contract: Optional[Dict]             # 服务端确认的规模契约
     requested_writing_style: Optional[str]    # 用户指定写作风格（约束AI生成总纲）
     creative_brief: Optional[Dict]            # 创作简报（母题、冲突、读者承诺与内容边界）
+    genre_strategy: Optional[Dict]            # 本作品专属题材策略
+    genre_strategy_feedback: Optional[str]    # 题材策略修改要求
+    genre_strategy_version: Optional[int]     # 题材策略版本
+    genre_strategy_enabled: Optional[bool]   # 是否启用 AI 题材策略阶段
     creative_brief_feedback: Optional[str]    # 用户对创作简报的修改要求
     character_design: Optional[Dict]           # 已确认角色表、命名策略与关系轴
+    character_fact_source: Optional[Dict]      # 真正人工确认的事实入账回执
+    chapter_constraints: Optional[Dict]        # 本次模型输入使用的服务端事实快照
+    chapter_fact_input: Optional[Dict]         # 输入摘要，不代表正文通过事实校验
+    fact_reports: Optional[Dict]               # 绑定稿件与快照的审校报告
+    fact_gate_snapshot: Optional[Dict]         # 归档事务复验的可信快照
+    fact_acknowledgements: Optional[Dict]      # 独立人工确认，不能由质量接受替代
+    fact_continuation: Optional[Dict]          # 事实审核结束后恢复的节点结果
+    fact_artifact: Optional[Dict]              # 当前待审核完整稿件，禁止公开状态透出
     character_design_feedback: Optional[str]  # 用户对角色设计的重生成要求
     character_design_return_to: Optional[str] # 旧 checkpoint 补做角色设计后的返回节点
     title_feedback: Optional[str]              # 用户对书名提案的修改要求
@@ -61,6 +88,7 @@ class NovelAgentState(TypedDict):
     plan_replan_request: Optional[Dict]         # 用户或漂移触发的重规划请求
     plan_fulfillment: Optional[Dict]            # 当前章计划兑现结果
     plan_drift_severity: Optional[str]          # none/minor/major
+    last_plan_execution: Optional[Dict]
     tactical_window: Optional[Dict]             # 当前章的战术窗口（候选或已接受）
     tactical_previous_window: Optional[Dict]    # 生成候选时的上一已接受窗口
     tactical_window_expected_version: Optional[int]  # 战术追加版本基线
@@ -95,6 +123,8 @@ class NovelAgentState(TypedDict):
     user_decision: Optional[Dict]             # 用户决策
     revision_instructions: Optional[str]       # 用户提供的修正指令（优先），否则AI自动修正
     revision_attempts: int                    # 自动模式修正重试次数，用于循环修正防死循环
+    automatic_recovery: Optional[Dict]         # 当前章节各审核节点的自动修复预算
+    auto_mode: Optional[bool]                  # 最近一次服务端执行选择的推进模式
     revision_history: Optional[List[Dict]]    # 自动修订的审读问题历史
     quality_gate: Optional[Dict]              # 服务端计算的质量判定与分项评分
     quality_results: Annotated[List[Dict], add]  # 跨章节保留的审读审计结果
@@ -108,6 +138,7 @@ class NovelAgentState(TypedDict):
     llm_config: Optional[Dict]                # LLM配置，用于节点中获取LLM实例
     workflow_run_id: Optional[str]            # 配额幂等键，恢复时沿用
     prompt_version: Optional[str]              # 本轮使用的提示词契约版本
+    prompt_snapshot: Optional[Dict[str, str]]  # 本轮绑定的不可变提示词内容
 
     # ========== 内部路由 ==========
     __next_node__: Optional[str]               # persist_node 设定阶段的目标节点

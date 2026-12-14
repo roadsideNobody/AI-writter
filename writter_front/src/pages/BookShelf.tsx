@@ -1,5 +1,5 @@
-import { App, Button, Empty, Input, Progress, Segmented, Skeleton } from 'antd'
-import { CheckOutlined, DeleteOutlined, EditOutlined, PlusOutlined, SearchOutlined, SelectOutlined } from '@ant-design/icons'
+import { App, Button, Empty, Input, Popover, Progress, Segmented, Skeleton } from 'antd'
+import { CheckOutlined, DeleteOutlined, EditOutlined, PlusOutlined, SearchOutlined, SelectOutlined, SettingOutlined } from '@ant-design/icons'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { AppShell } from '@/components/AppShell'
@@ -74,18 +74,28 @@ export default function BookShelf() {
       <div className="shelf-page page-enter">
         <section className="shelf-intro">
           <div>
-            <span className="eyebrow">私人小说编辑部</span>
-            <h1>我的书架</h1>
-            <p>从设定、章节生成到质量审读，稿件都在同一张创作桌上推进。</p>
+            <h1>作品管理</h1>
+            <p>
+              我的作品{!loading && !loadError ? ` · 共 ${novels.length} 部 · 默认进入对话创作工作台` : ''}
+            </p>
           </div>
-          <div className="shelf-controls">
-            <label>新任务默认模式</label>
-            <Segmented
-              value={autoMode ? 'auto' : 'manual'}
-              onChange={(value) => setAutoMode(value === 'auto')}
-              options={[{ label: '逐步确认', value: 'manual' }, { label: '自动推进', value: 'auto' }]}
-            />
-          </div>
+          <Popover
+            trigger="click"
+            placement="bottomRight"
+            title="旧工作台默认执行模式"
+            content={(
+              <div className="shelf-controls">
+                <label>仅影响原自动流程工作台的新任务</label>
+                <Segmented
+                  value={autoMode ? 'auto' : 'manual'}
+                  onChange={(value) => setAutoMode(value === 'auto')}
+                  options={[{ label: '逐步确认', value: 'manual' }, { label: '自动推进', value: 'auto' }]}
+                />
+              </div>
+            )}
+          >
+            <Button type="text" icon={<SettingOutlined />}>旧工作台偏好</Button>
+          </Popover>
         </section>
 
         <div className="shelf-toolbar">
@@ -207,7 +217,7 @@ export default function BookShelf() {
                     </div>
                     <h2>{novel.title || '未命名作品'}</h2>
                     <p>{novel.summary || '这部作品还没有简介。'}</p>
-                    <Progress percent={progress} showInfo={false} strokeColor="#176b5b" />
+                    <Progress percent={progress} showInfo={false} strokeColor="var(--accent)" />
                     <span className="book-open-action">
                       <EditOutlined /> {novel.status === 'completed' ? '查看稿件' : progress > 0 ? '继续创作' : '打开稿件'}
                     </span>

@@ -14,7 +14,7 @@ import type {
   TacticalPlanResponse, TacticalPlanVersionSummary,
 } from '@/types/novel'
 import {
-  autoResumeValue, hasChapterChanges, interruptKey, rewindImpactText, shouldAutoResume,
+  autoResumeValue, hasChapterChanges, interruptKey, rewindImpactText,
 } from '../novelStudioUtils'
 import { useAutoRunNotifications } from './useAutoRunNotifications'
 
@@ -360,9 +360,14 @@ function useAutoResume(
 ): void {
   useEffect(() => {
     const interrupt = workflow.state.interrupt
-    if (!interrupt || !shouldAutoResume(autoMode, active, interrupt, lastInterruptRef.current)) return
+    if (!interrupt || !autoMode || !active || interrupt.action === 'creative_paused') return
+    if (interruptKey(interrupt) === lastInterruptRef.current) return
     lastInterruptRef.current = interruptKey(interrupt)
-    void workflow.resume(autoResumeValue(interrupt, novelType), true)
+    if (interrupt.action === 'require_novel_type') {
+      void workflow.resume(autoResumeValue(interrupt, novelType), true)
+    } else {
+      void workflow.retry(true)
+    }
   }, [active, autoMode, lastInterruptRef, novelType, workflow])
 }
 
@@ -389,7 +394,7 @@ function useDetachedSync(
   sync: ReturnType<typeof useWorkflowStream>['sync'],
 ): void {
   useEffect(() => {
-    if (connection !== 'detached' || !['running', 'stalled'].includes(status)) return
+    if (connection !== 'detached' || !['running', 'stalled', 'cancelling'].includes(status)) return
     const poll = () => void sync(true).catch(() => undefined)
     let timer = window.setInterval(poll, detachedPollDelay())
     const restart = () => {
@@ -537,7 +542,7 @@ function useWorkflowCommands(params: WorkflowCommandParams) {
     if (!interrupt) return start()
     setInterruptRef(params.lastInterruptRef, interruptKey(interrupt))
     params.setActive(true)
-    await params.workflow.resume(autoResumeValue(interrupt, params.novelType), true)
+    await params.workflow.retry(true)
     await params.refresh()
   }, [params, start])
   const stop = useCallback(async () => {
@@ -650,6 +655,8 @@ function useStudioDocument(novelId: string, app: AppContext, planningEnabled: bo
 }
 
 function studioCompleted(state: DocumentState, workflow: WorkflowViewState): boolean {
+  if (state.novel?.status === 'postprocess_pending' || state.progress?.status === 'postprocess_pending') return false
+  if (state.novel?.total_outline?.author_config && ['paused', 'running', 'stalled', 'recoverable', 'cancelling', 'error'].includes(workflow.status)) return false
   const total = state.progress?.total_chapters || state.novel?.total_outline?.total_chapters || 0
   const current = workflow.currentChapter ?? state.progress?.current_chapter ?? 0
   const busy = ['running', 'paused', 'stalled', 'cancelling'].includes(workflow.status)

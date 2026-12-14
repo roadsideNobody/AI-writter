@@ -6,12 +6,13 @@ from dataclasses import replace
 from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import Integer, cast, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from typing import Any, Optional, List
 
 from service.entities.novel import Novel
 from service.entities.chapter import Chapter
+from service.value_objects.fact_gate import FactGateBlockedError
 from service.ports.novel_repository import NovelRepository
 from service.ports.novel_plan_repository import (
     NovelPlanRepository,
@@ -38,18 +39,23 @@ from .models import (
     NovelPlanVersionModel,
     NovelTacticalPlanVersionModel,
 )
+from infrastructure.database.runtime_guard import assert_execution_owner
+from infrastructure.database.creative_repository import create_creative_session
+from infrastructure.database.workbench_models import SourceChunkModel
 
 
 async def _lock_novel(
     session: AsyncSession, tenant_id: uuid.UUID, novel_id: uuid.UUID
 ) -> NovelModel | None:
-    return (
+    result = (
         await session.execute(
             select(NovelModel)
             .where(NovelModel.tenant_id == tenant_id, NovelModel.id == novel_id)
             .with_for_update()
         )
     ).scalar_one_or_none()
+    await assert_execution_owner(session, tenant_id, novel_id)
+    return result
 
 
 def _checkpoint_sync_request(
@@ -193,6 +199,7 @@ def _add_continuity_memories(
     derived = (
         ("chapter_summary", chapter_summary),
         ("story_state", story_state),
+        ("story_state_snapshot", story_state),
         ("rolling_plan", rolling_plan),
     )
     for memory_type, content in derived:
@@ -225,6 +232,11 @@ async def _delete_replaced_data(
         if discard_following
         else ChapterModel.chapter_index == chapter_index
     )
+    await session.execute(delete(SourceChunkModel).where(
+        SourceChunkModel.tenant_id == tenant_id, SourceChunkModel.novel_id == novel_id,
+        SourceChunkModel.source_type == "chapter",
+        SourceChunkModel.chapter_index >= chapter_index if discard_following else SourceChunkModel.chapter_index == chapter_index,
+    ))
     await session.execute(
         delete(ChapterModel).where(
             ChapterModel.tenant_id == tenant_id,
@@ -310,6 +322,50 @@ async def _selected_rewind_index(
     return min((row.chapter_index for row in rows), default=None)
 
 
+async def _restore_story_state_snapshot(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    novel_id: uuid.UUID,
+    rewind_to: int,
+) -> None:
+    """Drop snapshots from rewound chapters and restore the latest surviving snapshot."""
+    chapter_index_col = cast(MemoryModel.meta_data["chapter_index"].astext, Integer)
+    await session.execute(
+        delete(MemoryModel).where(
+            MemoryModel.tenant_id == tenant_id,
+            MemoryModel.novel_id == novel_id,
+            MemoryModel.meta_data["type"].astext == "story_state_snapshot",
+            chapter_index_col >= rewind_to,
+        )
+    )
+    if rewind_to <= 0:
+        return
+    latest = (
+        await session.execute(
+            select(MemoryModel)
+            .where(
+                MemoryModel.tenant_id == tenant_id,
+                MemoryModel.novel_id == novel_id,
+                MemoryModel.meta_data["type"].astext == "story_state_snapshot",
+                chapter_index_col < rewind_to,
+            )
+            .order_by(chapter_index_col.desc(), MemoryModel.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if latest is None:
+        return
+    snap_idx = (latest.meta_data or {}).get("chapter_index", rewind_to - 1)
+    session.add(
+        MemoryModel(
+            tenant_id=tenant_id,
+            novel_id=novel_id,
+            content=latest.content,
+            meta_data={"type": "story_state", "chapter_index": snap_idx},
+        )
+    )
+
+
 async def _delete_chapters_from(
     session: AsyncSession,
     tenant_id: uuid.UUID,
@@ -325,6 +381,10 @@ async def _delete_chapters_from(
             )
         )
     ).all()
+    await session.execute(delete(SourceChunkModel).where(
+        SourceChunkModel.tenant_id == tenant_id, SourceChunkModel.novel_id == novel_id,
+        SourceChunkModel.source_type == "chapter", SourceChunkModel.chapter_index >= rewind_to,
+    ))
     await session.execute(
         delete(ChapterModel).where(
             ChapterModel.tenant_id == tenant_id,
@@ -345,6 +405,7 @@ async def _delete_chapters_from(
         rewind_to + 1,
         from_chapter=True,
     )
+    await _restore_story_state_snapshot(session, tenant_id, novel_id, rewind_to)
     return len(rows)
 
 
@@ -742,6 +803,14 @@ def _record_execution_progress(
     novel.progress = progress
 
 
+def _edited_fact_metadata(chapter: Chapter) -> dict[str, Any]:
+    metadata = dict(chapter.user_decision or {})
+    for key in ("fact_gate", "fact_review", "fact_input"):
+        metadata.pop(key, None)
+    metadata["fact_validation_status"] = "manual_edit_unverified"
+    return metadata
+
+
 async def _update_chapter_row(
     session: AsyncSession,
     tenant_id: uuid.UUID,
@@ -762,6 +831,7 @@ async def _update_chapter_row(
             content=chapter.content,
             word_count=chapter.word_count,
             version=expected_version + 1,
+            user_decision=_edited_fact_metadata(chapter),
             updated_at=chapter.updated_at,
         )
     )
@@ -819,9 +889,14 @@ class PostgresNovelRepository(
     async def aclose(self) -> None:
         await self.engine.dispose()
 
-    async def save(self, tenant_id: str, novel: Novel) -> Novel:
+    async def save(self, tenant_id: str, novel: Novel, *, creation_command=None) -> Novel:
         """保存小说"""
         async with self.async_session() as session:
+            from infrastructure.database.creative_commands import record_control, replay_creation
+            if creation_command and await replay_creation(
+                session, uuid.UUID(tenant_id), novel.id, creation_command["key"], creation_command["payload"],
+            ):
+                return novel
             novel_model = NovelModel(
                 id=novel.id,
                 tenant_id=uuid.UUID(tenant_id),
@@ -839,6 +914,18 @@ class PostgresNovelRepository(
                 updated_at=novel.updated_at,
             )
             session.add(novel_model)
+            if novel.total_outline and novel.total_outline.author_config:
+                await session.flush()
+                await create_creative_session(
+                    session, uuid.UUID(tenant_id), novel.id,
+                    novel.total_outline.author_config, novel.total_outline.total_chapters,
+                )
+                novel_model.total_outline = {**novel_model.total_outline, "author_config": {
+                    "author_mode": "autonomous_v1", "creative_schema_version": 1,
+                }}
+            if creation_command:
+                record_control(session, uuid.UUID(tenant_id), novel.id, creation_command["key"],
+                               creation_command["payload"], {"novel_id": str(novel.id)})
             await session.commit()
             return novel
 
@@ -877,6 +964,19 @@ class PostgresNovelRepository(
                 created_at=novel_model.created_at,
                 updated_at=novel_model.updated_at,
             )
+
+    async def completed_chapter_word_counts(self, tenant_id: str, novel_id: str) -> list[dict]:
+        """仅查询本租户作品已归档正文长度，不加载全文或信任旧缓存字数。"""
+        async with self.async_session() as session:
+            result = await session.execute(
+                select(ChapterModel.chapter_index, func.char_length(ChapterModel.content)).where(
+                    ChapterModel.tenant_id == uuid.UUID(tenant_id),
+                    ChapterModel.novel_id == uuid.UUID(novel_id),
+                    ChapterModel.status == "completed",
+                ).order_by(ChapterModel.chapter_index)
+            )
+            return [{"chapter_index": index, "word_count": count or 0}
+                    for index, count in result.all()]
 
     async def find_by_id_with_chapters(
         self, tenant_id: str, novel_id: str
@@ -983,6 +1083,7 @@ class PostgresNovelRepository(
     async def update(self, tenant_id: str, novel: Novel) -> Novel:
         """更新小说"""
         async with self.async_session() as session:
+            await _lock_novel(session, uuid.UUID(tenant_id), novel.id)
             stmt = (
                 update(NovelModel)
                 .where(
@@ -1007,6 +1108,7 @@ class PostgresNovelRepository(
     async def delete(self, tenant_id: str, novel_id: str) -> None:
         """删除小说"""
         async with self.async_session() as session:
+            await _lock_novel(session, uuid.UUID(tenant_id), uuid.UUID(novel_id))
             stmt = delete(NovelModel).where(
                 NovelModel.tenant_id == uuid.UUID(tenant_id),
                 NovelModel.id == uuid.UUID(novel_id),
@@ -1029,6 +1131,7 @@ class PostgresNovelRepository(
             ).one_or_none()
             if location is None:
                 return
+            await _lock_novel(session, tenant_uuid, location.novel_id)
             await session.execute(delete(ChapterModel).where(
                 ChapterModel.tenant_id == uuid.UUID(tenant_id),
                 ChapterModel.id == chapter_uuid,
@@ -1045,6 +1148,7 @@ class PostgresNovelRepository(
         tenant_uuid = uuid.UUID(tenant_id)
         novel_uuid = uuid.UUID(novel_id)
         async with self.async_session() as session, session.begin():
+            await _lock_novel(session, tenant_uuid, novel_uuid)
             await session.execute(
                 delete(ChapterModel)
                 .where(ChapterModel.tenant_id == tenant_uuid)
@@ -1082,6 +1186,7 @@ class PostgresNovelRepository(
     ) -> Chapter:
         """保存章节"""
         async with self.async_session() as session:
+            await _lock_novel(session, uuid.UUID(tenant_id), uuid.UUID(novel_id))
             chapter_model = ChapterModel(
                 id=chapter.id,
                 tenant_id=uuid.UUID(tenant_id),
@@ -1101,34 +1206,37 @@ class PostgresNovelRepository(
                 updated_at=chapter.updated_at,
             )
             session.add(chapter_model)
+            from infrastructure.database.workbench_repository import index_source
+            await index_source(session, tenant_id, novel_id, "chapter", chapter.id, chapter.title, chapter.version, chapter.content, "chapter", chapter.chapter_index)
             await session.commit()
             return chapter
 
     async def replace_chapter(
-        self,
-        tenant_id: str,
-        novel_id: str,
-        chapter: Chapter,
-        memory_content: str,
-        memory_metadata: dict,
-        progress: Progress,
+        self, tenant_id: str, novel_id: str, chapter: Chapter,
+        memory_content: str, memory_metadata: dict, progress: Progress,
         *,
         chapter_summary: str | None = None,
         story_state: str | None = None,
         rolling_plan: str | None = None,
         discard_following: bool = False,
+        fact_guard: Any = None,
     ) -> Chapter:
-        """Atomically replace a chapter and every continuity artifact derived from it."""
+        """在同一小说锁和事务内复验事实，再替换章节及连续性数据。"""
         tenant_uuid = uuid.UUID(tenant_id)
         novel_uuid = uuid.UUID(novel_id)
         async with self.async_session() as session, session.begin():
             if await _lock_novel(session, tenant_uuid, novel_uuid) is None:
                 raise RuntimeError("章节保存失败：目标小说不存在")
+            if fact_guard is not None:
+                await fact_guard(session, chapter)
+            elif (chapter.user_decision or {}).get("fact_gate"):
+                raise FactGateBlockedError("带事实回执的章节必须执行事务内复验")
+            from infrastructure.database.creative_archive import guard_creative_archive
+            if await guard_creative_archive(session, tenant_uuid, novel_uuid, chapter):
+                return chapter
             if discard_following:
                 progress.checkpoint_sync = _checkpoint_sync_request(
-                    chapter.chapter_index + 1,
-                    chapter.chapter_index,
-                    progress.is_complete(),
+                    chapter.chapter_index + 1, chapter.chapter_index, progress.is_complete(),
                 )
             invalidated_types = [
                 memory_type
@@ -1139,28 +1247,19 @@ class PostgresNovelRepository(
                 if should_invalidate
             ]
             await _delete_replaced_data(
-                session,
-                tenant_uuid,
-                novel_uuid,
-                chapter.chapter_index,
-                discard_following=discard_following,
-                invalidated_types=invalidated_types,
+                session, tenant_uuid, novel_uuid, chapter.chapter_index,
+                discard_following=discard_following, invalidated_types=invalidated_types,
             )
             session.add(_chapter_model(tenant_uuid, novel_uuid, chapter))
             _add_continuity_memories(
-                session,
-                tenant_uuid,
-                novel_uuid,
-                chapter,
-                memory_content,
-                memory_metadata,
-                chapter_summary,
-                story_state,
-                rolling_plan,
+                session, tenant_uuid, novel_uuid, chapter, memory_content,
+                memory_metadata, chapter_summary, story_state, rolling_plan,
             )
             await _set_novel_progress(
                 session, tenant_uuid, novel_uuid, progress, chapter.updated_at
             )
+            from infrastructure.database.workbench_repository import index_source
+            await index_source(session, tenant_id, novel_id, "chapter", chapter.id, chapter.title, chapter.version, chapter.content, "chapter", chapter.chapter_index)
         return chapter
 
     async def rewind_chapters_atomically(
@@ -1269,8 +1368,19 @@ class PostgresNovelRepository(
                 from_chapter=False,
             )
             _mark_edit_checkpoint_sync(novel, chapter.updated_at)
+            from infrastructure.database.workbench_repository import index_source
+            await index_source(session, tenant_id, novel_id, "chapter", chapter.id, chapter.title, next_version, chapter.content, "chapter", chapter.chapter_index)
         chapter.version = next_version
         return chapter
+
+    async def defer_checkpoint_sync(self, tenant_id: str, novel_id: str, expected: dict, replacement: dict) -> bool:
+        """仅对仍未变化的恢复请求追加退避元数据，避免覆盖新的编辑操作。"""
+        async with self.async_session() as session, session.begin():
+            novel = await _lock_novel(session, uuid.UUID(tenant_id), uuid.UUID(novel_id))
+            if novel is None or (novel.progress or {}).get("checkpoint_sync") != expected:
+                return False
+            novel.progress = {**novel.progress, "checkpoint_sync": replacement}
+            return True
 
     async def clear_checkpoint_sync(
         self,
@@ -1475,6 +1585,7 @@ class PostgresNovelRepository(
         self, tenant_id: str, novel_id: str, window: TacticalWindow,
         expected_version: int, *, idempotency_key: str,
         created_by_user_id: str | None = None,
+        reuse_unchanged: bool = False,
     ) -> TacticalWindow:
         window.assert_valid()
         if expected_version < 0:
@@ -1495,6 +1606,12 @@ class PostgresNovelRepository(
                 return _idempotent_tactical_result(existing, window)
             current = await _latest_tactical_model(session, tenant_uuid, novel_uuid)
             current_version = current.version if current else 0
+            # Fact repair may replace the outline proposal after the window committed.
+            if (reuse_unchanged and current is not None
+                    and window.version == current_version
+                    and expected_version in {current_version, current_version - 1}
+                    and _same_tactical_request(current, window)):
+                return _tactical_from_model(current)
             if current_version != expected_version:
                 raise TacticalPlanVersionConflictError("战术计划已更新，请刷新后重试")
             accepted = replace(window, version=current_version + 1)

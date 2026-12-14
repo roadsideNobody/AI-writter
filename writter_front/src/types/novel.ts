@@ -27,6 +27,17 @@ export interface GenreContext {
   narrative_pace?: string
 }
 
+export interface GenreStrategy {
+  reader_promise: string
+  plot_engine: string
+  style_constraints: string[]
+  chapter_requirements: string[]
+  review_dimensions: string[]
+  avoid_solutions: string[]
+  tone_guidance: string
+  originality_hooks: string[]
+}
+
 export interface GenreOption {
   value: string
   label: string
@@ -90,9 +101,17 @@ export interface TitleSuggestion {
   hint?: string
   category?: string
   total_score?: number
+  score_max?: number
+  score_version?: string
+  hook_strength?: number
+  promise_clarity?: number
+  audience_fit?: number
+  memorability?: number
+  naturalness?: number
 }
 
 export interface NovelOutline {
+  author_config?: import('./creative').AuthorConfiguration
   story_background?: string
   main_characters?: Array<Record<string, JsonValue>>
   main_plot?: Record<string, JsonValue>
@@ -325,6 +344,7 @@ export interface PlanReplanRequest {
 }
 
 export interface NovelCreateRequest {
+  author_config?: import('./creative').AuthorConfiguration
   novel_type: string
   title?: string
   summary?: string
@@ -387,6 +407,7 @@ export interface ChapterSummary {
   version: number
   review_status: ChapterReviewStatus
   quality_score: number | null
+  reader_comprehension?: Record<string, JsonValue> | null
 }
 
 export interface ChapterDetail extends ChapterSummary {
@@ -408,12 +429,14 @@ export interface ReflectionIssue {
 }
 
 export type WorkflowEventType =
+  | 'creative'
   | 'status'
   | 'reasoning'
   | 'content_delta'
   | 'chapter_persisted'
   | 'metadata_updated'
   | 'quality'
+  | 'plan_reconciled'
   | 'interrupt'
   | 'progress'
   | 'completed'
@@ -446,6 +469,9 @@ export type ReviewDecision =
   | { proposal_id: string; decision: 'replace'; value: JsonValue }
 
 export type ReviewInterruptAction =
+  | 'creative_paused'
+  | 'fact_review_required'
+  | 'review_or_modify_genre_strategy'
   | 'review_or_modify_creative_brief'
   | 'review_or_modify_character_design'
   | 'confirm_or_provide_title'
@@ -477,6 +503,7 @@ interface InterruptBase {
   ai_generated_summary?: string
   ai_generated_outline?: Record<string, JsonValue>
   ai_generated_creative_brief?: CreativeBrief
+  ai_generated_genre_strategy?: GenreStrategy
   ai_generated_character_design?: CharacterDesignProposal
   issues?: ReflectionIssue[]
   [key: string]: unknown
@@ -497,6 +524,7 @@ export interface LegacyInterruptInfo extends InterruptBase {
 export type InterruptInfo = ReviewInterruptInfo | SystemInterruptInfo | LegacyInterruptInfo
 
 export interface WorkflowExecutionSnapshot {
+  cancel_requested?: boolean
   status?: 'running' | 'cancelling' | 'completed' | 'cancelled' | 'idle' | string
   active_node?: string
   command_id?: string
@@ -517,5 +545,14 @@ export interface WorkflowSnapshot {
   next_nodes?: string[]
   execution?: WorkflowExecutionSnapshot
   server_time?: string
+  blocker?: {
+    code: string
+    message: string
+    node?: string
+    retryable: boolean
+    bucket?: string
+    used?: number
+    limit?: number
+  } | null
   state: Record<string, unknown>
 }

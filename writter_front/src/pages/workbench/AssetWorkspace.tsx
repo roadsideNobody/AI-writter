@@ -1,0 +1,485 @@
+import {
+  CheckCircleOutlined,
+  ClockCircleOutlined,
+  CopyOutlined,
+  DatabaseOutlined,
+  EditOutlined,
+  FileAddOutlined,
+  FileSearchOutlined,
+  HistoryOutlined,
+  MoreOutlined,
+  ReloadOutlined,
+  SafetyCertificateOutlined,
+  ThunderboltOutlined,
+} from '@ant-design/icons'
+import {
+  Alert,
+  App,
+  Button,
+  Checkbox,
+  Drawer,
+  Dropdown,
+  Empty,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Radio,
+  Segmented,
+  Select,
+  Tag,
+  Tooltip,
+} from 'antd'
+import { useEffect, useMemo, useState } from 'react'
+import { novelApi } from '@/api/novel'
+import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
+import type { ChapterSummary, NovelResponse } from '@/types/novel'
+import type {
+  AdoptionAcceptance,
+  WorkbenchAsset,
+  WorkbenchAssetKind,
+  WorkbenchSource,
+} from '@/types/workbench'
+import { DraftCanvasDrawer } from './DraftCanvasDrawer'
+import { StoryLedgerPanel } from './StoryLedgerPanel'
+
+export interface AssetDraft {
+  content: string
+  sourceMessageId?: string
+  title?: string
+  kind?: WorkbenchAssetKind
+}
+
+interface AssetFormValues {
+  title: string
+  kind: WorkbenchAssetKind
+  content: string
+}
+
+interface AdoptionFormValues {
+  acceptance: AdoptionAcceptance
+  target: 'append' | 'existing'
+  chapter_number?: number
+  target_chapter_id?: string
+}
+
+type AssetFilterGroup = 'all' | 'chapter' | 'setting' | 'outline'
+
+const kindOptions: Array<{ value: WorkbenchAssetKind; label: string }> = [
+  { value: 'idea', label: '灵感' },
+  { value: 'world', label: '世界设定' },
+  { value: 'character', label: '角色' },
+  { value: 'outline', label: '大纲' },
+  { value: 'chapter', label: '章节草稿' },
+  { value: 'reference', label: '参考资料' },
+]
+
+function kindLabel(kind: WorkbenchAssetKind): string {
+  return kindOptions.find((item) => item.value === kind)?.label || kind
+}
+
+function reviewLabel(asset: WorkbenchAsset): string {
+  const gate = asset.review?.gate
+  if (gate && typeof gate === 'object') {
+    const decision = (gate as { decision?: string }).decision
+    if (decision === 'pass') return '已通过'
+    if (decision) return '有审阅问题'
+  }
+  return asset.review ? '已审阅' : '未审阅'
+}
+
+function defaultAcceptance(asset?: WorkbenchAsset): AdoptionAcceptance {
+  if (!asset?.review) return 'unreviewed'
+  const gate = asset.review.gate
+  if (gate && typeof gate === 'object' && (gate as { decision?: string }).decision === 'pass') return 'reviewed'
+  return 'with_issues'
+}
+
+function AssetEditor({ novelId, draft, editing, onClose, onSaved }: {
+  novelId: string
+  draft?: AssetDraft
+  editing?: WorkbenchAsset
+  onClose: () => void
+  onSaved: (asset: WorkbenchAsset) => void
+}) {
+  const { message } = App.useApp()
+  const [form] = Form.useForm<AssetFormValues>()
+  const [saving, setSaving] = useState(false)
+  const open = Boolean(draft || editing)
+  useEffect(() => {
+    if (!open) return
+    form.setFieldsValue(editing ? {
+      title: editing.title, kind: editing.kind, content: editing.content,
+    } : {
+      title: draft?.title || '', kind: draft?.kind || 'idea', content: draft?.content || '',
+    })
+  }, [draft, editing, form, open])
+  const submit = async () => {
+    const values = await form.validateFields()
+    setSaving(true)
+    try {
+      const asset = editing
+        ? await workbenchApi.updateAsset(novelId, editing.id, { ...values, expected_version: editing.version })
+        : await workbenchApi.createAsset(novelId, {
+          ...values,
+          ...(draft?.sourceMessageId ? { source_message_id: draft.sourceMessageId } : {}),
+        })
+      onSaved(asset)
+      onClose()
+      message.success(editing ? '资产已更新' : '资产已保存')
+    } catch (error) {
+      message.error(workbenchErrorMessage(error))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return <Modal title={editing ? '编辑资产' : '保存为资产'} open={open} onCancel={onClose}
+    onOk={() => void submit()} confirmLoading={saving} okText="保存" destroyOnHidden>
+    <Form form={form} layout="vertical" requiredMark={false}>
+      <Form.Item name="title" label="名称" rules={[{ required: true, message: '请填写资产名称' }]}>
+        <Input maxLength={100} />
+      </Form.Item>
+      <Form.Item name="kind" label="类型" rules={[{ required: true }]}><Select options={kindOptions} /></Form.Item>
+      <Form.Item name="content" label="内容" rules={[{ required: true, message: '资产内容不能为空' }]}>
+        <Input.TextArea rows={12} />
+      </Form.Item>
+    </Form>
+  </Modal>
+}
+
+function AdoptionDialog({ novelId, asset, chapters, onClose, onAdopted }: {
+  novelId: string
+  asset?: WorkbenchAsset
+  chapters: ChapterSummary[]
+  onClose: () => void
+  onAdopted: () => void
+}) {
+  const { message } = App.useApp()
+  const [form] = Form.useForm<AdoptionFormValues>()
+  const target = Form.useWatch('target', form) || 'append'
+  const [saving, setSaving] = useState(false)
+  const submit = async () => {
+    if (!asset) return
+    const values = await form.validateFields()
+    const selected = chapters.find((chapter) => chapter.id === values.target_chapter_id)
+    setSaving(true)
+    try {
+      await workbenchApi.adoptAsset(novelId, asset.id, {
+        expected_version: asset.version,
+        acceptance: values.acceptance,
+        ...(values.target === 'existing' && selected ? {
+          target_chapter_id: selected.id,
+          expected_chapter_version: selected.version,
+        } : { chapter_index: Math.max(0, (values.chapter_number ?? chapters.length + 1) - 1) }),
+      })
+      message.success('章节草稿已采用')
+      onAdopted()
+      onClose()
+    } catch (error) {
+      message.error(workbenchErrorMessage(error))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return <Modal title="采用章节草稿" open={Boolean(asset)} onCancel={onClose} onOk={() => void submit()}
+    okText="确认采用" confirmLoading={saving} destroyOnHidden>
+    <Alert type="warning" showIcon title="采用后将写入正式章节，并更新作品进度与记忆。" />
+    <Form form={form} layout="vertical" initialValues={{
+      acceptance: defaultAcceptance(asset), target: 'append', chapter_number: chapters.length + 1,
+    }}>
+      <Form.Item name="acceptance" label="审阅结论" rules={[{ required: true }]}>
+        <Select options={[
+          { value: 'reviewed', label: '已审阅通过' },
+          { value: 'with_issues', label: '带问题采用' },
+          { value: 'unreviewed', label: '未经审阅采用' },
+        ]} />
+      </Form.Item>
+      <Form.Item name="target" label="采用位置"><Radio.Group options={[
+        { value: 'append', label: '追加为新章节' }, { value: 'existing', label: '替换现有章节' },
+      ]} /></Form.Item>
+      {target === 'existing' ? <Form.Item name="target_chapter_id" label="目标章节"
+        rules={[{ required: true, message: '请选择目标章节' }]}>
+        <Select options={chapters.map((chapter) => ({
+          value: chapter.id, label: `第 ${chapter.chapter_index + 1} 章 · ${chapter.title}`,
+        }))} />
+      </Form.Item> : <Form.Item name="chapter_number" label="章节序号"
+        rules={[{ required: true, message: '请填写章节序号' }]}>
+        <InputNumber min={1} max={Math.max(chapters.length + 101, 101)} />
+      </Form.Item>}
+    </Form>
+  </Modal>
+}
+
+function SourceDrawer({ sources, available, open, onClose }: {
+  sources: WorkbenchSource[]
+  available: boolean
+  open: boolean
+  onClose: () => void
+}) {
+  return <Drawer title="检索来源" open={open} onClose={onClose} size="large">
+    {!available && <Alert type="warning" showIcon title="关键词检索暂不可用，固定设定仍会继续参与创作。" />}
+    {sources.length ? <ul className="workbench-plain-list">
+      {sources.map((source, index) => <li key={`${source.source_id}:${source.start}:${index}`}>
+        <article className="source-hit">
+          <header><strong>{source.title}</strong><Tag>v{source.version}</Tag><span>{source.start}-{source.end}</span></header>
+          <p>{source.text}</p><small>{source.source_type} · 匹配度 {source.score.toFixed(3)}</small>
+        </article>
+      </li>)}
+    </ul> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配来源" />}
+  </Drawer>
+}
+
+function ReviewDrawer({ asset, onClose, onRepairIssue }: {
+  asset?: WorkbenchAsset
+  onClose: () => void
+  onRepairIssue?: (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => void
+}) {
+  const review = asset?.review
+  const decision = review?.gate.decision === 'pass' ? '通过' : review?.gate.decision || '待处理'
+  return <Drawer title="章节审阅结果" open={Boolean(asset)} onClose={onClose} size="large">
+    {review ? <div className="asset-review-result">
+      <header><div><span>审阅结论</span><strong>{decision}</strong></div>
+        <div><span>质量分</span><strong>{review.gate.score ?? '—'}</strong></div>
+        <div><span>资产版本</span><strong>v{review.asset_version}</strong></div></header>
+      <section><h3>审阅问题</h3>{review.issues.length ? review.issues.map((issue, index) => <article key={index}>
+        <div><Tag color={issue.severity === 'high' ? 'error' : issue.severity === 'medium' ? 'warning' : 'default'}>{issue.severity || 'issue'}</Tag>
+          <strong>{issue.description || '未命名问题'}</strong></div>
+        {issue.evidence && <p>{issue.evidence}</p>}{issue.suggestion && <small>{issue.suggestion}</small>}
+        {asset && onRepairIssue && <div style={{ marginTop: 8 }}>
+          <Button size="small" type="primary" ghost onClick={() => { onRepairIssue(asset, issue); onClose() }}>按此建议修复</Button>
+        </div>}
+      </article>) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有发现问题" />}</section>
+    </div> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无审阅结果" />}
+  </Drawer>
+}
+
+export function AssetWorkspace({
+  novelId,
+  assets,
+  legacySources,
+  chapters,
+  selectedIds,
+  activeCanvasAssetId,
+  draft,
+  onDraftConsumed,
+  onSelectionChange,
+  onChanged,
+  onRepairIssue,
+  onOpenCanvas,
+  onCarryToNextChapter,
+}: {
+  novelId: string
+  assets: WorkbenchAsset[]
+  legacySources: WorkbenchSource[]
+  chapters: ChapterSummary[]
+  selectedIds: string[]
+  activeCanvasAssetId?: string
+  draft?: AssetDraft
+  onDraftConsumed: () => void
+  onSelectionChange: (ids: string[]) => void
+  onChanged: () => void
+  onRepairIssue?: (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => void
+  onOpenCanvas?: (asset: WorkbenchAsset) => void
+  onCarryToNextChapter?: (guidance: string) => void
+}) {
+  const { message } = App.useApp()
+  const [editorDraft, setEditorDraft] = useState<AssetDraft>()
+  const [editing, setEditing] = useState<WorkbenchAsset>()
+  const [history, setHistory] = useState<WorkbenchAsset[]>([])
+  const [historyAsset, setHistoryAsset] = useState<WorkbenchAsset>()
+  const [compareVersion, setCompareVersion] = useState<WorkbenchAsset>()
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [copying, setCopying] = useState<WorkbenchAsset>()
+  const [novels, setNovels] = useState<NovelResponse[]>([])
+  const [copyTarget, setCopyTarget] = useState<string>()
+  const [adopting, setAdopting] = useState<WorkbenchAsset>()
+  const [polishing, setPolishing] = useState<WorkbenchAsset>()
+  const [reviewDetails, setReviewDetails] = useState<WorkbenchAsset>()
+  const [activeTab, setActiveTab] = useState<'assets' | 'ledger'>('assets')
+  const [kindFilter, setKindFilter] = useState<AssetFilterGroup>('all')
+  const [sources, setSources] = useState<WorkbenchSource[]>([])
+  const [sourceOpen, setSourceOpen] = useState(false)
+  const [searchAvailable, setSearchAvailable] = useState(true)
+  const [searching, setSearching] = useState(false)
+  const [reviewingId, setReviewingId] = useState<string>()
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const filteredAssets = useMemo(() => {
+    if (kindFilter === 'all') return assets
+    if (kindFilter === 'chapter') return assets.filter((item) => item.kind === 'chapter')
+    if (kindFilter === 'setting') return assets.filter((item) => item.kind === 'world' || item.kind === 'character')
+    return assets.filter((item) => item.kind === 'outline' || item.kind === 'idea' || item.kind === 'reference')
+  }, [assets, kindFilter])
+
+  const toggle = (assetId: string, checked: boolean) => onSelectionChange(
+    checked ? [...selectedIds, assetId] : selectedIds.filter((id) => id !== assetId),
+  )
+  const openHistory = async (asset: WorkbenchAsset) => {
+    setHistoryAsset(asset)
+    setCompareVersion(undefined)
+    setHistoryOpen(true)
+    try { setHistory(await workbenchApi.assetVersions(novelId, asset.id)) }
+    catch (error) { message.error(workbenchErrorMessage(error)) }
+  }
+  const restoreVersion = async (version: WorkbenchAsset) => {
+    if (!historyAsset) return
+    try {
+      await workbenchApi.updateAsset(novelId, historyAsset.id, {
+        title: version.title, kind: historyAsset.kind, content: version.content, expected_version: historyAsset.version,
+      })
+      message.success(`已将 v${version.version} 恢复为新版本`)
+      setHistoryOpen(false)
+      setCompareVersion(undefined)
+      onChanged()
+    } catch (error) { message.error(workbenchErrorMessage(error)) }
+  }
+  const openCopy = async (asset: WorkbenchAsset) => {
+    setCopying(asset)
+    try { setNovels((await novelApi.list()).filter((novel) => novel.id !== novelId)) }
+    catch { message.error('作品列表读取失败') }
+  }
+  const copy = async () => {
+    if (!copying || !copyTarget) return
+    try {
+      await workbenchApi.copyAsset(novelId, copying.id, {
+        target_novel_id: copyTarget, expected_version: copying.version,
+      })
+      message.success('资产副本已保存到目标作品')
+      setCopying(undefined)
+    } catch (error) { message.error(workbenchErrorMessage(error)) }
+  }
+  const review = async (asset: WorkbenchAsset) => {
+    setReviewingId(asset.id)
+    try { const value = await workbenchApi.reviewAsset(novelId, asset.id, asset.version); setReviewDetails(value); message.success('章节草稿已审阅'); onChanged() }
+    catch (error) { message.error(workbenchErrorMessage(error)) }
+    finally { setReviewingId(undefined) }
+  }
+  const search = async (query: string) => {
+    if (!query.trim()) return
+    setSearching(true)
+    try { const result = await workbenchApi.search(novelId, query.trim()); setSources(result.hits); setSearchAvailable(result.available); setSourceOpen(true) }
+    catch (error) { message.error(workbenchErrorMessage(error)) }
+    finally { setSearching(false) }
+  }
+  const reindex = async () => {
+    try { await workbenchApi.reindex(novelId); message.success('检索索引已更新') }
+    catch (error) { message.error(workbenchErrorMessage(error)) }
+  }
+  const handleOpenCanvas = (asset: WorkbenchAsset) => {
+    if (onOpenCanvas) onOpenCanvas(asset)
+    else setPolishing(asset)
+  }
+
+  return <>
+    <aside className="workbench-assets" aria-label="作品资产">
+      <header className="pane-heading"><div><span>NOTES</span><h2>设定与资料</h2></div>
+        <div className="asset-header-actions">
+          <Tooltip title="新建设定/草稿"><Button size="small" aria-label="新建资产" icon={<FileAddOutlined />} onClick={() => setEditorDraft({ content: '' })}>新建</Button></Tooltip>
+          <Tooltip title="刷新检索索引"><Button size="small" type="text" aria-label="重建检索索引" icon={<ReloadOutlined />} onClick={() => void reindex()} /></Tooltip>
+        </div>
+      </header>
+      <div className="asset-tab-wrap">
+        <Segmented block size="small" value={activeTab} onChange={(value) => setActiveTab(value as 'assets' | 'ledger')}
+          options={[{ value: 'assets', label: `设定与草稿 (${assets.length})` }, { value: 'ledger', label: '故事账本' }]} />
+      </div>
+      {activeTab === 'ledger' ? (
+        <div className="asset-list">
+          <StoryLedgerPanel novelId={novelId} onCarryToNextChapter={onCarryToNextChapter} />
+        </div>
+      ) : <>
+        <Input.Search aria-label="检索来源" placeholder="搜设定、人物或已写章节" enterButton={<FileSearchOutlined />}
+          loading={searching} onSearch={(value) => void search(value)} />
+        {assets.length >= 3 && (
+          <div className="asset-kind-filters" role="group" aria-label="按类型筛选资产">
+            {([
+              ['all', '全部'],
+              ['chapter', '章节草稿'],
+              ['setting', '设定/角色'],
+              ['outline', '大纲/灵感'],
+            ] as Array<[AssetFilterGroup, string]>).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={kindFilter === key ? 'active' : ''}
+                onClick={() => setKindFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="asset-list" aria-live="polite">
+          {filteredAssets.length ? filteredAssets.map((asset) => {
+            const isActiveCanvas = activeCanvasAssetId === asset.id
+            const reviewScore = asset.review?.gate?.score
+            return <article className={`asset-row${isActiveCanvas ? ' canvas-active' : ''}`} key={asset.id}>
+              <Checkbox aria-label={`引用资产 ${asset.title}`} checked={selectedSet.has(asset.id)}
+                onChange={(event) => toggle(asset.id, event.target.checked)} />
+              <div className="asset-copy">
+                <header><strong>{asset.title}</strong><Tag>{kindLabel(asset.kind)}</Tag></header>
+                <p>{asset.content}</p>
+                <small>v{asset.version} · {reviewLabel(asset)}{reviewScore !== undefined ? ` (${reviewScore}分)` : ''}</small>
+              </div>
+              <Dropdown trigger={['click']} menu={{ items: [
+                { key: 'edit', icon: <EditOutlined />, label: '编辑', onClick: () => setEditing(asset) },
+                { key: 'history', icon: <HistoryOutlined />, label: '版本历史', onClick: () => void openHistory(asset) },
+                { key: 'copy', icon: <CopyOutlined />, label: '复制到其他作品', onClick: () => void openCopy(asset) },
+              ] }}><Button size="small" type="text" aria-label={`管理资产 ${asset.title}`} icon={<MoreOutlined />} /></Dropdown>
+              {asset.kind === 'chapter' && <div className="asset-chapter-actions">
+                <Button size="small" type={isActiveCanvas ? 'primary' : 'default'} ghost={isActiveCanvas}
+                  aria-label="稿纸精修" icon={<ThunderboltOutlined />} onClick={() => handleOpenCanvas(asset)}>
+                  {isActiveCanvas ? '精修中' : '稿纸精修'}
+                </Button>
+                {asset.review && <Button size="small" aria-label="查看审阅结果" onClick={() => setReviewDetails(asset)}>审阅结果</Button>}
+                <Button size="small" aria-label="审阅章节草稿" loading={reviewingId === asset.id} disabled={Boolean(reviewingId)}
+                  icon={<SafetyCertificateOutlined />} onClick={() => void review(asset)}>审阅</Button>
+                <Button size="small" type="primary" aria-label="采用为章节" icon={<CheckCircleOutlined />} onClick={() => setAdopting(asset)}>采用</Button>
+              </div>}
+            </article>
+          }) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={assets.length ? '当前分类下暂无资产' : '暂无资产'} />}
+          {legacySources.length > 0 && <section className="legacy-sources" aria-label="原始设定">
+            <header><DatabaseOutlined /><strong>原始设定</strong><Tag>只读</Tag></header>
+            {legacySources.map((source) => <article key={source.source_id}>
+              <div><strong>{source.title}</strong><p>{source.text}</p></div>
+              <Button size="small" onClick={() => setEditorDraft({
+                title: source.title, content: source.text,
+                kind: source.title.includes('角色') ? 'character' : source.title.includes('大纲') ? 'outline' : 'world',
+              })}>另存为资产</Button>
+            </article>)}
+          </section>}
+        </div>
+      </>}
+    </aside>
+    <AssetEditor novelId={novelId} draft={editorDraft || draft} editing={editing}
+      onClose={() => { setEditorDraft(undefined); setEditing(undefined); if (draft) onDraftConsumed() }} onSaved={onChanged} />
+    <Drawer title="资产版本历史与分支对比" open={historyOpen} onClose={() => { setHistoryOpen(false); setCompareVersion(undefined) }} size="large">
+      {compareVersion && historyAsset && <section className="span-diff-box" aria-label="版本对比" style={{ marginBottom: 14 }}>
+        <div className="span-diff-old"><strong>历史版本 v{compareVersion.version}（{compareVersion.title}）</strong><p>{compareVersion.content}</p></div>
+        <div className="span-diff-new"><strong>当前版本 v{historyAsset.version}（{historyAsset.title}）</strong><p>{historyAsset.content}</p></div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+          <Button size="small" type="primary" onClick={() => void restoreVersion(compareVersion)}>恢复 v{compareVersion.version} 为新版本</Button>
+          <Button size="small" onClick={() => setCompareVersion(undefined)}>关闭对比</Button>
+        </div>
+      </section>}
+      {history.length ? <ul className="workbench-plain-list">
+        {history.map((version) => <li key={version.version}>
+          <article className="asset-version">
+            <header><ClockCircleOutlined /><strong>v{version.version}</strong><span>{version.title}</span>
+              {historyAsset && version.version !== historyAsset.version && <Button size="small" type="link"
+                onClick={() => setCompareVersion(version)}>与当前版本对比</Button>}
+            </header><p>{version.content}</p>
+          </article>
+        </li>)}
+      </ul> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无历史版本" />}
+    </Drawer>
+    <Modal title="复制到其他作品" open={Boolean(copying)} onCancel={() => setCopying(undefined)} onOk={() => void copy()}
+      okText="复制" okButtonProps={{ disabled: !copyTarget }} destroyOnHidden>
+      <Select aria-label="目标作品" value={copyTarget} onChange={setCopyTarget} placeholder="选择目标作品" style={{ width: '100%' }}
+        options={novels.map((novel) => ({ value: novel.id, label: novel.title || '未命名作品' }))} />
+    </Modal>
+    <AdoptionDialog novelId={novelId} asset={adopting} chapters={chapters} onClose={() => setAdopting(undefined)} onAdopted={onChanged} />
+    <ReviewDrawer asset={reviewDetails} onClose={() => setReviewDetails(undefined)} onRepairIssue={onRepairIssue} />
+    <DraftCanvasDrawer novelId={novelId} asset={polishing} onClose={() => setPolishing(undefined)} onSaved={onChanged} />
+    <SourceDrawer sources={sources} available={searchAvailable} open={sourceOpen} onClose={() => setSourceOpen(false)} />
+  </>
+}

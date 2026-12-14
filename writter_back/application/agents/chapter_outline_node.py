@@ -11,6 +11,8 @@ from langgraph.types import Command
 from application.continuity import normalize_chapter_contract, validate_chapter_contract
 from application.errors import InvalidReviewDecisionError, RetryableWorkflowError
 from application.feature_policy import require_planning_v1
+from application.fact_workflow import attach_fact_input, bind_chapter_fact_input
+from application.fact_gate_workflow import check_fact_artifact
 from application.planning import select_plan_context
 from application.tactical_planning import (
     execution_contract_requirements,
@@ -23,6 +25,7 @@ from application.reserved_names import (
     hydrate_reserved_introductions,
 )
 from application.prompts.chapter_outline_prompts import (
+    AUTONOMOUS_CHAPTER_OUTLINE_SCHEMA,
     CHAPTER_OUTLINE_SCHEMA,
     build_chapter_outline_prompt,
 )
@@ -66,11 +69,27 @@ def _validated_outline(
 ) -> dict[str, Any]:
     if not isinstance(generated, dict) or not generated:
         raise RuntimeError("章节细纲生成失败：模型未返回有效 JSON")
-    outline = normalize_chapter_contract(generated, chapter_number)
+    autonomous = (total_outline or {}).get("author_config", {}).get("author_mode") == "autonomous_v1"
+    outline = dict(generated) if autonomous else normalize_chapter_contract(generated, chapter_number)
+    if autonomous:
+        from application.prompts.reader_contract import normalize_reader_contract
+        outline["reader_contract"] = normalize_reader_contract(outline, chapter_number)
+        outline["creative_contract_version"] = 1
     outline = hydrate_reserved_introductions(outline, total_outline or {})
+    if autonomous:
+        from application.creative.scenes import validate_scene_identities
+        validate_scene_identities(outline, total_outline or {})
+    version = (total_outline or {}).get("reader_quality_version", 0)
+    outline["reader_quality_version"] = version
+    if version == 1 and chapter_number <= 3:
+        from application.reader_entry import validate_reader_entry
+        outline["reader_entry"] = validate_reader_entry(outline, chapter_number)
+    if version == 1:
+        for scene in outline.get("scenes") or []:
+            scene["reader_quality_version"] = 1
     if plan is not None and window is not None:
         outline = _attach_execution_contract(outline, plan, window, chapter_number)
-    issues = validate_chapter_contract(outline, chapter_number)
+    issues = validate_chapter_contract(outline, chapter_number, autonomous=autonomous)
     if issues:
         raise RuntimeError(f"第 {chapter_number} 章细纲生成失败：" + "；".join(issues))
     word_count = outline.get("estimated_word_count", 5000)
@@ -134,6 +153,18 @@ def _attach_execution_contract(
     return result
 
 
+async def _creative_plan_context(
+    state: NovelAgentState, config: RunnableConfig, chapter_number: int,
+    plan: NovelPlan | None, plan_context: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if state.get("author_mode") != "autonomous_v1":
+        return plan_context
+    from application.creative.artifacts import workspace
+    work = await workspace(config)
+    decision = await work.latest("decision", f"{chapter_number}:plan{plan.version if plan else 0}")
+    return {**(plan_context or {}), "character_decision": decision["payload"]} if decision else plan_context
+
+
 async def _generate_outline(
     state: NovelAgentState, config: RunnableConfig, chapter_number: int
 ) -> dict[str, Any]:
@@ -146,7 +177,8 @@ async def _generate_outline(
     )
     plan = _novel_plan(state) if _schema5(state) else None
     window = _tactical_window(state) if plan else None
-    plan_context = _plan_context(state, chapter_number)
+    plan_context: dict[str, Any] | None = _plan_context(state, chapter_number)
+    plan_context = await _creative_plan_context(state, config, chapter_number, plan, plan_context)
     tactical_context = hydrate_tactical_window(window, plan) if window and plan else {}
     requirements = _execution_requirements(plan, chapter_number) if plan else {}
     errors: list[str] = []
@@ -166,7 +198,7 @@ async def _generate_outline(
         )
         generated = await llm.structured_generate(
             prompt=append_review_feedback(prompt, state.get("chapter_outline_feedback")),
-            schema=CHAPTER_OUTLINE_SCHEMA,
+            schema=_outline_schema(state, chapter_number),
             temperature=0.45,
         )
         try:
@@ -180,9 +212,14 @@ async def _generate_outline(
             return _attach_plan_contract(
                 outline, plan_context, tactical_context=tactical_context
             )
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             errors = [str(exc)]
     raise RetryableWorkflowError("章节细纲执行契约校验失败：" + "；".join(errors))
+
+
+def _outline_schema(state: dict, chapter_number: int) -> dict:
+    schema = AUTONOMOUS_CHAPTER_OUTLINE_SCHEMA if state.get("author_mode") == "autonomous_v1" else CHAPTER_OUTLINE_SCHEMA
+    return {**schema, "reader_entry": "object"} if state.get("reader_quality_version") == 1 and chapter_number <= 3 else schema
 
 
 def _schema5(state: NovelAgentState) -> bool:
@@ -224,7 +261,7 @@ def _plan_context(
 
 def _attach_plan_contract(
     outline: dict[str, Any],
-    context: dict[str, Any],
+    context: dict[str, Any] | None,
     *,
     tactical_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -241,7 +278,14 @@ def _attach_plan_contract(
 def _accept_outline_update(
     state: NovelAgentState, outline: dict[str, Any], *, clear_proposal: bool = False,
 ) -> dict[str, Any]:
+    from application.goal_contract import compile_goal_contract
+
     total = _total_outline(state.get("total_outline"))
+    outline = dict(outline)
+    outline.pop("goal_contract", None)
+    contract = compile_goal_contract(state)
+    if contract:
+        outline["goal_contract"] = contract
     update: dict[str, Any] = {
         "chapter_outlines": [outline],
         "total_outline": consume_reserved_introductions(total, outline),
@@ -251,11 +295,15 @@ def _accept_outline_update(
     return update
 
 
+async def _gate_outline(state: NovelAgentState, config: RunnableConfig, outline: dict, command: Command) -> Command:
+    return await check_fact_artifact(state, config, json.dumps(outline, ensure_ascii=False, sort_keys=True), "outline", command)
+
+
 async def chapter_outline_node(
     state: NovelAgentState,
     config: RunnableConfig,
 ) -> Command[Literal[
-    "router_agent", "chapter_outline_review_node", "chapter_plan_review_node"
+    "router_agent", "chapter_outline_review_node", "chapter_plan_review_node", "fact_review_node"
 ]]:
     """生成当前章节细纲并保存提案，不执行人工审核。"""
     if _schema5(state):
@@ -282,21 +330,24 @@ async def chapter_outline_node(
             ),
         )
         if not _schema5(state):
-            return Command(goto="router_agent", update={
+            return await _gate_outline(state, config, outline, Command(goto="router_agent", update={
                 **_accept_outline_update(state, outline),
                 "chapter_outlines_input": None,
-            })
-        return _chapter_plan_proposal(state, outline, chapter_number)
+            }))
+        return await _gate_outline(state, config, outline, _chapter_plan_proposal(state, outline, chapter_number))
+    config, fact_update = await bind_chapter_fact_input(state, config)
     outline = await _generate_outline(state, config, chapter_number)
     if _schema5(state):
-        return _chapter_plan_proposal(state, outline, chapter_number)
-    return Command(
+        command = attach_fact_input(_chapter_plan_proposal(state, outline, chapter_number), fact_update)
+        return await _gate_outline(state, config, outline, command)
+    command = attach_fact_input(Command(
         goto="chapter_outline_review_node",
         update={
             **proposal_update(state, "chapter_outline", outline, chapter_number),
             "chapter_outline_feedback": None,
         },
-    )
+    ), fact_update)
+    return await _gate_outline(state, config, outline, command)
 
 
 def _assembled_slots(
@@ -362,6 +413,7 @@ async def _accept_tactical_window(
         int(state.get("tactical_window_expected_version", 0) or 0),
         idempotency_key=idempotency_key,
         created_by_user_id=str(user_id) if user_id else None,
+        reuse_unchanged=True,
     )
 
 
@@ -408,7 +460,7 @@ def _regenerate_chapter_plan(scope: str, instruction: str) -> Command:
 
 async def chapter_plan_review_node(
     state: NovelAgentState, config: RunnableConfig
-) -> Command[Literal["router_agent", "chapter_outline_node", "tactical_plan_node"]]:
+) -> Command[Literal["router_agent", "chapter_outline_node", "tactical_plan_node", "fact_review_node"]]:
     """Review and atomically bind a tactical version to the chapter outline."""
     await require_planning_v1(config)
     chapter_number = int(state.get("current_chapter_index", 0) or 0) + 1
@@ -442,22 +494,26 @@ async def chapter_plan_review_node(
         config,
     )
     outline = _accepted_outline(state, payload, accepted, chapter_number)
-    return Command(goto="router_agent", update={
-        **_accept_outline_update(state, outline, clear_proposal=True),
+    committed = {
         "tactical_window": accepted.to_dict(),
         "tactical_window_expected_version": accepted.version,
         "tactical_window_persisted": True,
+    }
+    command = await _gate_outline(state, config, outline, Command(goto="router_agent", update={
+        **_accept_outline_update(state, outline, clear_proposal=True),
+        **committed,
         "tactical_plan_feedback": None,
         "chapter_outline_feedback": None,
         "chapter_plan_revision_scope": None,
-    })
+    }))
+    return Command(goto=command.goto, update={**(command.update or {}), **committed})
 
 
 async def chapter_outline_review_node(
     state: NovelAgentState,
     config: RunnableConfig,
-) -> Command[Literal["router_agent", "chapter_outline_node"]]:
-    """审核已保存的章节细纲，本节点不得调用 LLM。"""
+) -> Command[Literal["router_agent", "chapter_outline_node", "fact_review_node"]]:
+    """审核已保存的章节细纲，替换或事实变化后重新校验。"""
     chapter_number = int(state.get("current_chapter_index", 0) or 0) + 1
     proposal = require_proposal(state, "chapter_outline", chapter_number)
     decision = decide_proposal(
@@ -479,13 +535,13 @@ async def chapter_outline_review_node(
     outline = _validated_outline(
         selected, chapter_number, _total_outline(state.get("total_outline")),
     )
-    return Command(
+    return await _gate_outline(state, config, outline, Command(
         goto="router_agent",
         update={
             **_accept_outline_update(state, outline, clear_proposal=True),
             "chapter_outline_feedback": None,
         },
-    )
+    ))
 
 
 def _regenerate_chapter_outline(feedback: str) -> Command:

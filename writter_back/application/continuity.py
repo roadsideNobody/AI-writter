@@ -61,6 +61,88 @@ def split_memory_sections(memory_context: str) -> dict[str, str]:
     return sections
 
 
+def _state_transition_lines(parsed: dict[str, Any]) -> list[str]:
+    timeline = parsed.get("timeline") if isinstance(parsed.get("timeline"), dict) else {}
+    transition = parsed.get("last_transition") if isinstance(parsed.get("last_transition"), dict) else {}
+    lines: list[str] = []
+    if timeline.get("current_time"):
+        lines.append(f"- 当前时间：{timeline['current_time']}")
+    if transition.get("location"):
+        lines.append(f"- 定格地点：{transition['location']}")
+    if transition.get("last_action"):
+        lines.append(f"- 定格动作：{transition['last_action']}")
+    if transition.get("next_pressure"):
+        lines.append(f"- 紧邻压力：{transition['next_pressure']}")
+    return ["【此刻定格现场（严禁空间瞬移）】", *lines] if lines else []
+
+
+def _state_character_lines(parsed: dict[str, Any]) -> list[str]:
+    loc_map = {
+        str(item.get("character") or "").strip(): str(item.get("location") or "").strip()
+        for item in (parsed.get("locations") or [])
+        if isinstance(item, dict) and item.get("character")
+    }
+    lines: list[str] = []
+    seen: set[str] = set()
+    for char in (parsed.get("characters") or [])[:8]:
+        if not isinstance(char, dict):
+            continue
+        name = str(char.get("name") or "").strip()
+        if not name:
+            continue
+        seen.add(name)
+        parts = [f"位置={loc_map.get(name) or '见上文'}"]
+        if char.get("inventory"):
+            inv = "、".join(str(x) for x in char["inventory"][:5])
+            parts.append(f"随身={inv}")
+        if char.get("physical_state"):
+            parts.append(f"状态={str(char['physical_state'])[:60]}")
+        if char.get("goal"):
+            parts.append(f"目标={str(char['goal'])[:50]}")
+        lines.append(f"- {name}：" + "｜".join(parts))
+    for name, loc in loc_map.items():
+        if name not in seen and loc:
+            lines.append(f"- {name}：位置={loc}")
+    return ["【人物唯一位置与持物（严禁同屏分身或道具增殖）】", *lines] if lines else []
+
+
+def _state_open_items(items: Any, label: str, limit: int = 6) -> list[str]:
+    lines: list[str] = []
+    for item in (items or []):
+        if isinstance(item, dict) and item.get("status", "open") == "open":
+            desc = str(item.get("description") or "").strip()
+            if desc:
+                lines.append(f"- {desc[:90]}")
+        if len(lines) >= limit:
+            break
+    return [f"【{label}】", *lines] if lines else []
+
+
+def project_story_state(raw_state: str, budget: int) -> str:
+    """Project S-layer JSON by priority so physical locations and props are never amputated."""
+    clean = str(raw_state or "").strip()
+    if not clean or budget <= 0:
+        return ""
+    try:
+        parsed = json.loads(clean)
+    except json.JSONDecodeError:
+        return compact_text(clean, budget)
+    if not isinstance(parsed, dict):
+        return compact_text(clean, budget)
+    sections = [
+        *_state_transition_lines(parsed),
+        *_state_character_lines(parsed),
+        *_state_open_items(parsed.get("open_conflicts"), "当前未解冲突", 5),
+        *_state_open_items(parsed.get("foreshadowing"), "待回收伏笔", 5),
+    ]
+    projected = "\n".join(sections).strip()
+    if not projected:
+        return compact_text(clean, budget)
+    if len(projected) <= budget:
+        return projected
+    return compact_text(projected, budget, tail_ratio=0.15)
+
+
 def build_budgeted_context(memory_context: str, max_chars: int = 3200) -> str:
     """Build a section-aware context without dropping all trailing memory layers."""
     sections = split_memory_sections(memory_context)
@@ -73,13 +155,54 @@ def build_budgeted_context(memory_context: str, max_chars: int = 3200) -> str:
     parts: list[str] = []
     for name in present:
         budget = max(180, int(max_chars * weights[name] / total_weight))
-        parts.append(f"<{name}>\n{compact_text(sections[name], budget)}")
+        body = project_story_state(sections[name], budget) if name == "S层故事状态" else compact_text(sections[name], budget)
+        parts.append(f"<{name}>\n{body}")
     return "\n\n".join(parts)
 
 
 def extract_story_state(memory_context: str) -> str:
     """Return the latest structured S-layer state, if one exists."""
     return split_memory_sections(memory_context).get("S层故事状态", "")
+
+
+def _classify_foreshadowing(item: object, chapter_number: int) -> tuple[bool, str]:
+    if not isinstance(item, dict) or item.get("status") != "open":
+        return False, ""
+    desc = str(item.get("description") or "").strip()
+    if not desc:
+        return False, ""
+    intro = item.get("introduced_chapter", "?")
+    target = item.get("target_chapter")
+    if isinstance(target, int) and target - chapter_number <= 2:
+        return True, f"- [第{intro}章埋设 → 预计第{target}章回收] {desc}"
+    if target is None and isinstance(intro, int) and intro < chapter_number:
+        return False, f"- [第{intro}章遗留未回收] {desc}"
+    return False, ""
+
+
+def due_foreshadowing_block(memory_context: str, chapter_number: int) -> str:
+    """Surface due-soon foreshadowing and lingering open clues from earlier chapters."""
+    raw = extract_story_state(memory_context)
+    if not raw or chapter_number <= 0:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    explicit_due: list[str] = []
+    lingering: list[str] = []
+    for item in parsed.get("foreshadowing") or []:
+        is_explicit, line = _classify_foreshadowing(item, chapter_number)
+        if is_explicit:
+            explicit_due.append(line)
+        elif line:
+            lingering.append(line)
+    selected = (explicit_due + lingering[: max(0, 6 - len(explicit_due))])[:6]
+    if not selected:
+        return ""
+    return "【到期/前章遗留伏笔强制提醒（请在合适场景自然推进或回收）】\n" + "\n".join(selected)
 
 
 def _character_value(character: dict[str, Any], keys: tuple[str, ...]) -> str:
@@ -100,10 +223,31 @@ def _main_characters(total_outline: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in characters if isinstance(item, dict)]
 
 
+def _alias_terms(value: object) -> list[str]:
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return []
+
+
+def _character_aliases(character: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    primary = _character_value(character, _CHARACTER_NAME_KEYS)
+    if primary:
+        names.append(primary)
+    profile = character.get("profile")
+    sources = (character, profile) if isinstance(profile, dict) else (character,)
+    for source in sources:
+        for key in ("aliases", "alias", "别名", "外号", "称呼"):
+            names.extend(_alias_terms(source.get(key)))
+    return list(dict.fromkeys(names))
+
+
 def related_character_cards(
     total_outline: dict[str, Any], related_context: Any
 ) -> list[dict[str, Any]]:
-    """返回在当前场景、细纲或正文中被提及的完整角色卡。"""
+    """返回在当前场景、细纲或正文中被提及的完整角色卡（支持别名/外号匹配）。"""
     characters = _main_characters(total_outline)
     if not related_context:
         return []
@@ -111,12 +255,14 @@ def related_character_cards(
     return [
         character
         for character in characters
-        if (name := _character_value(character, _CHARACTER_NAME_KEYS))
-        and name in context_text
+        if any(alias in context_text for alias in _character_aliases(character))
     ]
 
 
 def _global_story_rules(total_outline: dict[str, Any]) -> dict[str, Any]:
+    from application.reader_entry import prose_reader_material
+    total_outline = prose_reader_material(
+        total_outline, enabled=total_outline.get("reader_quality_version") == 1)
     return {
         "source_title": total_outline.get("source_title", ""),
         "source_summary": total_outline.get("source_summary", ""),
@@ -204,6 +350,8 @@ def normalize_chapter_contract(
     normalized = dict(outline)
     normalized["chapter_number"] = chapter_number
     normalized.setdefault("chapter_goal", "推进当前卷核心冲突")
+    from application.prompts.reader_contract import normalize_reader_contract
+    normalized["reader_contract"] = normalize_reader_contract(normalized, chapter_number)
     normalized.setdefault("pov_character", "")
     normalized.setdefault("dramatic_question", "本章冲突将如何改变当前局势")
     normalized.setdefault("desire", "推进当前目标")
@@ -245,9 +393,12 @@ def normalize_chapter_contract(
 
 
 def validate_chapter_contract(
-    outline: dict[str, Any], chapter_number: int
+    outline: dict[str, Any], chapter_number: int, *, autonomous: bool = False,
 ) -> list[str]:
     """Validate the minimum causal contract required before prose generation."""
+    if autonomous:
+        from application.creative.scenes import validate_scene_contract
+        return validate_scene_contract(outline, chapter_number)
     issues: list[str] = []
     try:
         generated_number = int(outline.get("chapter_number", 0) or 0)

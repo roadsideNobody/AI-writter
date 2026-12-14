@@ -7,13 +7,14 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, NoReturn, TypeAlias
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from api.dependencies import get_tenant_context
+from api.generation_policy import ensure_generation_enabled
 from api.workflow_commands import (
     ClaimedWorkflowCommand,
     claim_command as _claim_command,
@@ -27,14 +28,21 @@ from api.workflow_commands import (
 )
 from application.checkpoint_reconciliation import reconcile_pending_checkpoint
 from application.errors import (
+    AutomaticRecoveryExhausted,
     InvalidReviewDecisionError,
     PlanningTemporarilyDisabledError,
     RetryableWorkflowError,
+    WorkflowNodeTimeoutError,
     StaleWorkflowDecisionError,
+    StructuredOutputInvalidError,
+    WorkflowCheckpointUnavailableError,
 )
 from application.events import WorkflowEvent
+from application.execution_fence import execution_fence, ExecutionLeaseLost
+from infrastructure.database.runtime_journal import RuntimeJournal
 from application.feature_policy import feature_policy
 from application.orchestrator import NovelOrchestrator
+from application.prompts.template_loader import prompt_manifest
 from application.proposals import (
     CURRENT_WORKFLOW_SCHEMA_VERSION,
 )
@@ -84,9 +92,20 @@ class PreparedWorkflow:
     is_retry: bool
     command: ClaimedWorkflowCommand
     auto_mode: bool = False
+    deadline: datetime | None = None
+    is_restart: bool = False
 
 
 StreamItem: TypeAlias = WorkflowEvent | Exception | None
+AUTO_HUMAN_ACTIONS = {
+    "creative_paused",
+    "fact_review_required",
+    "quality_gate_exhausted",
+    "quality_gate_human_review",
+    "quality_review_unavailable",
+    "summary_review_required",
+    "review_novel_plan",
+}
 
 
 def _resolve_command_id(idempotency_key: str | None) -> str:
@@ -98,10 +117,21 @@ def _resolve_command_id(idempotency_key: str | None) -> str:
 class StreamChannel:
     queue: asyncio.Queue[StreamItem]
     disconnected: asyncio.Event
+    journal: RuntimeJournal | None = None
+
+    async def emit(self, item: StreamItem) -> None:
+        owner = execution_fence.get()
+        if isinstance(item, WorkflowEvent) and self.journal is not None and owner is not None:
+            item = await self.journal.append(owner, item)
+        self.publish(item)
 
     def publish(self, item: StreamItem) -> None:
         if not self.disconnected.is_set():
-            self.queue.put_nowait(item)
+            try:
+                self.queue.put_nowait(item)
+            except asyncio.QueueFull:
+                self.disconnect()
+                self.queue.put_nowait(None)
 
     def disconnect(self) -> None:
         self.disconnected.set()
@@ -143,7 +173,11 @@ def _seed_initial_input(input_data: dict[str, Any], novel: Novel) -> None:
         input_data.setdefault("summary", novel.summary)
 
     outline = novel.total_outline
+    input_data["reader_quality_version"] = getattr(outline, "reader_quality_version", 0)
+    if isinstance(input_data.get("total_outline"), dict):
+        input_data["total_outline"]["reader_quality_version"] = input_data["reader_quality_version"]
     if outline is None:
+        input_data.setdefault("prompt_version", prompt_manifest()["version"])
         return
     if outline.scale:
         input_data.setdefault("scale_contract", dict(outline.scale))
@@ -151,6 +185,7 @@ def _seed_initial_input(input_data: dict[str, Any], novel: Novel) -> None:
         input_data.setdefault("target_total_words", outline.scale.get("target_total_words"))
     if outline.creative_brief:
         input_data.setdefault("creative_brief", outline.creative_brief)
+        _seed_genre_strategy(input_data, outline.creative_brief)
     if outline.main_characters:
         input_data.setdefault(
             "character_design",
@@ -163,17 +198,24 @@ def _seed_initial_input(input_data: dict[str, Any], novel: Novel) -> None:
     if outline.prompt_version:
         input_data.setdefault("prompt_version", outline.prompt_version)
     if outline.story_background and outline.main_plot and outline.volumes:
-        outline_data = asdict(outline)
-        if novel.title:
-            outline_data["source_title"] = novel.title
-        if novel.summary:
-            outline_data["source_summary"] = novel.summary
+        outline_data = {**asdict(outline), **({"source_title": novel.title} if novel.title else {}),
+                        **({"source_summary": novel.summary} if novel.summary else {})}
         input_data.setdefault("total_outline", outline_data)
         return
     if outline.total_chapters:
         input_data.setdefault("target_total_chapters", outline.total_chapters)
     if outline.writing_style:
         input_data.setdefault("requested_writing_style", outline.writing_style)
+    input_data.setdefault("prompt_version", prompt_manifest()["version"])
+
+
+def _seed_genre_strategy(
+    input_data: dict[str, Any], brief: Mapping[str, Any],
+) -> None:
+    strategy = brief.get("genre_strategy")
+    if isinstance(strategy, dict) and strategy:
+        input_data.setdefault("genre_strategy", dict(strategy))
+        input_data.setdefault("genre_strategy_version", (brief.get("genre_strategy_meta") or {}).get("version", 1))
 
 
 def _plan_replan_command(raw: Any) -> dict[str, Any] | None:
@@ -190,9 +232,23 @@ def _plan_replan_command(raw: Any) -> dict[str, Any] | None:
         expected = int(expected_value)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="expected_version 无效") from exc
-    if scope not in {"future", "volume", "scale"} or expected < 1 or not instruction:
+    mode = raw.get("repair_mode")
+    initial = mode == "cross_layer" and expected == 0 and bool(raw.get("repair_proposal_id"))
+    if (scope not in {"future", "volume", "scale"} or expected < (0 if initial else 1)
+            or not instruction or mode not in (None, "cross_layer")
+            or (mode == "cross_layer" and not initial)):
         raise HTTPException(status_code=422, detail="重规划范围、版本或修改指令无效")
-    return {"expected_version": expected, "scope": scope, "instruction": instruction}
+    result = {"expected_version": expected, "scope": scope, "instruction": instruction}
+    if initial:
+        result["repair_mode"] = mode
+    if "repair_proposal_id" in raw:
+        try:
+            if scope != "future" or not isinstance(raw["repair_proposal_id"], str):
+                raise ValueError("invalid repair intent")
+            result["repair_proposal_id"] = str(UUID(raw["repair_proposal_id"]))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="节点修复必须引用有效提案且保持未来范围") from exc
+    return result
 
 
 async def _seed_plan_input(
@@ -210,6 +266,34 @@ async def _seed_plan_input(
     return plan
 
 
+async def _seed_creative_input(
+    input_data: dict[str, Any], novel: Novel | None,
+    orchestrator: NovelOrchestrator, context: TenantContext, thread_id: str,
+) -> None:
+    """创作身份只从已持久化会话注入，拒绝客户端伪造模式或成果引用。"""
+    for key in list(input_data):
+        if key.startswith("creative_") or key in {
+            "author_mode", "author_config", "reader_quality_version", "reader_comprehension_receipt",
+            "reader_history",
+        }:
+            input_data.pop(key)
+    outline = getattr(novel, "total_outline", None)
+    if not outline or not getattr(outline, "author_config", None):
+        return
+    from infrastructure.database.creative_repository import PostgresCreativeRepository
+    repository = PostgresCreativeRepository(orchestrator.repository.async_session)
+    session = await repository.get_session(str(context.tenant_id), thread_id)
+    if session is None:
+        raise HTTPException(status_code=409, detail="自主创作会话缺失")
+    input_data.update(
+        author_mode="autonomous_v1", creative_session_id=session["id"],
+        creative_schema_version=1, author_config={"author_mode": "autonomous_v1"},
+    )
+    if session["stage"].startswith("postprocess:"):
+        input_data.update(creative_stage=session["stage"], is_completed=False,
+                          current_chapter_index=int(session["stage"].split(":")[1]))
+
+
 def _planning_run_id(
     context: TenantContext, thread_id: str, command_id: str
 ) -> str:
@@ -217,12 +301,41 @@ def _planning_run_id(
     return str(uuid5(NAMESPACE_URL, f"novel-plan:{identity}"))
 
 
+def _seed_explicit_replan(
+    input_data: dict[str, Any], replan: dict[str, Any], latest_plan: Any,
+) -> None:
+    from application.creative.plan_cross_layer_repair import initial_cross_layer_intent
+    initial = initial_cross_layer_intent(replan)
+    if ((initial and latest_plan is not None) or
+            (not initial and (latest_plan is None or latest_plan.version != replan["expected_version"]))):
+        raise _command_error(409, "plan_version_conflict", "计划版本已更新，请刷新后重试")
+    input_data.update(
+        plan_replan_request=replan, plan_generation=None, plan_feedback=None,
+        pending_proposal=None, pending_proposal_decision=None,
+    )
+
+
+async def _seed_milestone_repair(
+    input_data: dict[str, Any], replan: dict[str, Any], orchestrator: NovelOrchestrator,
+    context: TenantContext, thread_id: str,
+) -> None:
+    if not replan.get("repair_proposal_id"):
+        return
+    try:
+        trusted = await orchestrator.get_plan_repair_input(context, thread_id, replan)
+    except StaleWorkflowDecisionError as exc:
+        raise _command_error(409, "stale_plan_repair", str(exc)) from exc
+    input_data.update(trusted)
+
+
 async def _prepare_fresh_input(
     input_data: dict[str, Any], replan: dict[str, Any] | None,
     context: TenantContext, thread_id: str, orchestrator: NovelOrchestrator,
     quota: QuotaService, novel: Novel | None, command_id: str,
 ) -> None:
-    if novel is not None and novel.progress.is_complete() and replan is None:
+    await _seed_creative_input(input_data, novel, orchestrator, context, thread_id)
+    pending = str(input_data.get("creative_stage") or "").startswith("postprocess:")
+    if novel is not None and novel.progress.is_complete() and replan is None and not pending:
         raise _command_error(
             409,
             "novel_completed",
@@ -230,13 +343,15 @@ async def _prepare_fresh_input(
             False,
         )
     input_data["workflow_schema_version"] = _new_workflow_schema_version(context)
+    input_data.setdefault("genre_strategy_enabled", True)
     if novel is not None:
         _seed_initial_input(input_data, novel)
+    input_data.setdefault("prompt_version", prompt_manifest()["version"])
+    input_data.setdefault("prompt_snapshot", prompt_manifest(include_content=True)["snapshot"])
     latest_plan = await _seed_plan_input(input_data, orchestrator, context, thread_id)
     if replan is not None:
-        if latest_plan is None or latest_plan.version != replan["expected_version"]:
-            raise _command_error(409, "plan_version_conflict", "计划版本已更新，请刷新后重试")
-        input_data["plan_replan_request"] = replan
+        _seed_explicit_replan(input_data, replan, latest_plan)
+        await _seed_milestone_repair(input_data, replan, orchestrator, context, thread_id)
     elif (
         latest_plan is not None
         and novel is not None
@@ -331,6 +446,8 @@ async def _prepare_request(
     command.pop("tenant_id", None)
     auto_mode = command.pop("_auto_mode", input_data.pop("_auto_mode", False))
     replan = _plan_replan_command(command.pop("plan_replan", None))
+    if replan and replan.get("repair_proposal_id") and input_data:
+        raise HTTPException(status_code=422, detail="受限节点修复不接受自定义工作流输入")
     await _ensure_planning_available(
         orchestrator, context, thread_id, replan
     )
@@ -350,6 +467,7 @@ async def _prepare_request(
             input_data, replan, context, thread_id, orchestrator,
             quota, novel, command_id,
         )
+        input_data["auto_mode"] = bool(auto_mode)
     return (
         input_data if not is_resume and not is_retry else None,
         command.get("resume"),
@@ -398,7 +516,13 @@ def _workflow_contract_error(exc: Exception) -> dict[str, Any] | None:
     return None
 
 
-def _public_error_data(exc: Exception) -> dict[str, Any]:
+def _known_workflow_error(exc: Exception) -> dict[str, Any] | None:
+    if isinstance(exc, TimeoutError):
+        return {"code": "workflow_dependency_timeout",
+                "message": "当前步骤等待依赖服务超时，创作现场已保留，请重试当前步骤",
+                "retryable": True}
+    if isinstance(exc, AutomaticRecoveryExhausted):
+        return {"code": exc.code, "message": str(exc), "retryable": False}
     contract_error = _workflow_contract_error(exc)
     if contract_error:
         return contract_error
@@ -412,12 +536,41 @@ def _public_error_data(exc: Exception) -> dict[str, Any]:
         return {"code": exc.code, "message": str(exc), "retryable": True}
     if isinstance(exc, (QuotaExceededError, AIUnavailableError)):
         return {"code": "quota_exceeded", "message": str(exc), "retryable": False}
-    if isinstance(exc, RetryableWorkflowError):
+    if isinstance(exc, StructuredOutputInvalidError):
         return {
             "code": "structured_output_invalid",
             "message": "模型返回的审读结果格式不符合要求，请重试当前步骤",
             "retryable": True,
         }
+    if isinstance(exc, WorkflowNodeTimeoutError):
+        return {
+            "code": exc.code,
+            "message": str(exc),
+            "retryable": True,
+            "node": exc.node,
+            "timeout_seconds": exc.timeout_seconds,
+        }
+    if isinstance(exc, WorkflowCheckpointUnavailableError):
+        return {
+            "code": "workflow_checkpoint_unavailable",
+            "message": "当前没有可重试的创作现场，请先同步现场",
+            "retryable": False,
+        }
+    if isinstance(exc, RetryableWorkflowError):
+        return {
+            "code": "workflow_retryable",
+            "message": "当前步骤暂时无法继续，请同步创作现场后重试",
+            "retryable": True,
+        }
+    return None
+
+
+def _public_error_data(exc: Exception) -> dict[str, Any]:
+    if isinstance(exc, ExecutionLeaseLost):
+        return {"code": "execution_lease_lost", "message": "当前执行权已失效，请同步创作现场", "retryable": False}
+    known_error = _known_workflow_error(exc)
+    if known_error:
+        return known_error
     if settings.DEBUG:
         return {"code": "workflow_failed", "message": str(exc), "retryable": False}
     provider_error = _provider_status_error(exc)
@@ -514,6 +667,47 @@ async def _wait_for_auto_retry(exc: Exception) -> float:
     return delay
 
 
+def _auto_interrupt_value(event: WorkflowEvent) -> str | None:
+    """返回自动模式可消费的中断类型；硬门禁保持人工处理。"""
+    if event.type != "interrupt" or not isinstance(event.data, dict):
+        return None
+    interrupts = event.data.get("interrupts")
+    first = interrupts[0] if isinstance(interrupts, list) and interrupts else None
+    if not isinstance(first, Mapping):
+        return None
+    action = str(first.get("action") or "")
+    proposal_kind = str(first.get("proposal_kind") or "")
+    if action in AUTO_HUMAN_ACTIONS or proposal_kind in {"fact_review", "novel_plan"}:
+        return None
+    return "resume" if action == "require_novel_type" else "retry"
+
+
+async def _auto_interrupt_command(
+    orchestrator: NovelOrchestrator,
+    context: TenantContext,
+    thread_id: str,
+    prepared: PreparedWorkflow,
+    event: WorkflowEvent,
+) -> PreparedWorkflow | None:
+    kind = _auto_interrupt_value(event)
+    if kind is None:
+        return None
+    if kind == "resume":
+        state = await orchestrator.get_public_state(context, thread_id)
+        value = (state.get("state") or {}).get("novel_type")
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return replace(
+            prepared,
+            input_data=None,
+            resume_value=value,
+            is_resume=True,
+            is_retry=False,
+            is_restart=False,
+        )
+    return _retry_prepared(prepared)
+
+
 def _record_retry_attempt(
     orchestrator: NovelOrchestrator,
     context: TenantContext,
@@ -543,6 +737,7 @@ def _retry_prepared(prepared: PreparedWorkflow) -> PreparedWorkflow:
         resume_value=None,
         is_resume=False,
         is_retry=True,
+        is_restart=False,
     )
 
 
@@ -589,9 +784,15 @@ async def _prepare_execution(
     repository: PostgresNovelRepository,
     quota: QuotaService,
     command_store: WorkflowCommandStore,
+    background: bool = False,
+    claimed_command: ClaimedWorkflowCommand | None = None,
 ) -> PreparedWorkflow:
     novel = await _authorize_thread(context, thread_id, repository)
-    command = await _claim_command(command_store, context, thread_id, idempotency_key)
+    ensure_generation_enabled()
+    timeout = settings.WORKFLOW_BACKGROUND_TIMEOUT_SECONDS if background else settings.WORKFLOW_TIMEOUT_SECONDS
+    command = claimed_command or await _claim_command(
+        command_store, context, thread_id, idempotency_key, ttl_seconds=timeout,
+    )
     acquired = False
     try:
         await _acquire(orchestrator, context, thread_id)
@@ -632,7 +833,11 @@ async def _invoke_prepared(
     context: TenantContext,
     thread_id: str,
 ) -> Any:
-    async with asyncio.timeout(settings.WORKFLOW_TIMEOUT_SECONDS):
+    timeout = (
+        settings.WORKFLOW_BACKGROUND_TIMEOUT_SECONDS
+        if prepared.auto_mode else settings.WORKFLOW_TIMEOUT_SECONDS
+    )
+    async with asyncio.timeout(timeout):
         try:
             return await _invoke_once(prepared, orchestrator, context, thread_id)
         except Exception as exc:
@@ -691,6 +896,8 @@ def _raise_invoke_error(exc: BaseException, thread_id: str) -> NoReturn:
         raise _command_error(503, exc.code, str(exc)) from exc
     if isinstance(exc, (QuotaExceededError, AIUnavailableError)):
         raise _command_error(429, "quota_exceeded", str(exc), False) from exc
+    if isinstance(exc, AutomaticRecoveryExhausted):
+        raise _command_error(409, exc.code, str(exc), False) from exc
     if isinstance(exc, InvalidReviewDecisionError):
         raise _command_error(
             422, "invalid_workflow_decision", str(exc), False
@@ -743,6 +950,12 @@ async def invoke_workflow(
             )
 
 
+async def _shared_run_state(repository: PostgresNovelRepository, context: TenantContext, thread_id: str) -> dict[str, Any] | None:
+    if not isinstance(repository, PostgresNovelRepository):
+        return None
+    return await RuntimeJournal(repository.async_session).status(str(context.tenant_id), thread_id)
+
+
 @router.get("/{thread_id}/state")
 async def get_workflow_state(
     thread_id: str,
@@ -752,6 +965,10 @@ async def get_workflow_state(
 ) -> dict[str, Any]:
     novel = await _authorize_thread(context, thread_id, repository)
     try:
+        shared = await _shared_run_state(repository, context, thread_id)
+        if shared and shared["running"] and not orchestrator.is_executing(context, thread_id):
+            return {"thread_id": thread_id, "status": "running", "has_interrupt": False, "interrupts": [],
+                "state": {"current_chapter_index": novel.progress.current_chapter}, "execution": shared}
         if not orchestrator.is_executing(context, thread_id):
             status = await reconcile_pending_checkpoint(
                 repository, orchestrator, context, thread_id
@@ -793,11 +1010,12 @@ async def _produce_stream_events(
     current = prepared
     while True:
         try:
-            async for event in _stream_attempt(
-                orchestrator, context, thread_id, current
-            ):
-                sequence += 1
-                channel.publish(event.model_copy(update={"id": sequence}))
+            auto_resume, sequence = await _consume_stream_attempt(
+                channel, orchestrator, context, thread_id, current, sequence
+            )
+            if auto_resume is not None:
+                current = auto_resume
+                continue
             return
         except Exception as exc:
             if not _should_auto_retry(current, exc, attempt):
@@ -807,10 +1025,36 @@ async def _produce_stream_events(
             _record_retry_attempt(orchestrator, context, thread_id, attempt)
             sequence += 1
             delay = _retry_after_seconds(exc) or 0.0
-            channel.publish(
+            await channel.emit(
                 _auto_retry_event(thread_id, sequence, current, delay)
             )
             await _wait_for_auto_retry(exc)
+
+
+async def _consume_stream_attempt(
+    channel: StreamChannel,
+    orchestrator: NovelOrchestrator,
+    context: TenantContext,
+    thread_id: str,
+    prepared: PreparedWorkflow,
+    sequence: int,
+) -> tuple[PreparedWorkflow | None, int]:
+    auto_resume = None
+    async for event in _stream_attempt(orchestrator, context, thread_id, prepared):
+        sequence += 1
+        if prepared.auto_mode and event.type == "interrupt":
+            auto_resume = await _auto_interrupt_command(
+                orchestrator, context, thread_id, prepared, event
+            )
+            if auto_resume is not None:
+                event = WorkflowEvent(
+                    id=sequence, type="status", thread_id=thread_id,
+                    command_id=prepared.command.command_id,
+                    data={"status": "auto_continuing",
+                          "message": "自动模式正在处理当前中断并继续创作"},
+                )
+        await channel.emit(event.model_copy(update={"id": sequence}))
+    return auto_resume, sequence
 
 
 def _stream_attempt(
@@ -819,6 +1063,7 @@ def _stream_attempt(
     thread_id: str,
     prepared: PreparedWorkflow,
 ) -> AsyncIterator[WorkflowEvent]:
+    restart_options = {"is_restart": True} if prepared.is_restart else {}
     return orchestrator.stream_events(
         context,
         thread_id,
@@ -827,6 +1072,7 @@ def _stream_attempt(
         is_resume=prepared.is_resume,
         is_retry=prepared.is_retry,
         command_id=prepared.command.command_id,
+        **restart_options,
     )
 
 
@@ -874,8 +1120,9 @@ def _stream_timeout_error(thread_id: str, command_id: str) -> WorkflowEvent:
         command_id=command_id,
         data={
             "code": "workflow_timeout",
-            "message": "工作流执行超时，请重试当前步骤",
+            "message": "后台任务达到执行时限，创作现场已保留，请继续当前步骤",
             "retryable": True,
+            "timeout_seconds": settings.WORKFLOW_BACKGROUND_TIMEOUT_SECONDS,
         },
     )
 
@@ -944,8 +1191,12 @@ async def _settle_stream_command(
     applied: bool,
 ) -> None:
     try:
+        restart = getattr(command_store, "release_for_restart", None)
         if applied:
             await _finalize_command(command_store, context, thread_id, prepared.command)
+        elif prepared.auto_mode and getattr(command_store, "stopping", False) is True and callable(restart):
+            await restart(str(context.tenant_id), thread_id, prepared.command.command_id,
+                          prepared.command.lease_token)
         else:
             await _release_command(command_store, context, thread_id, prepared.command)
     except WorkflowCommandStoreUnavailable:
@@ -964,18 +1215,26 @@ async def _run_stream_execution(
     prepared: PreparedWorkflow,
 ) -> None:
     applied = False
+    seconds = settings.WORKFLOW_BACKGROUND_TIMEOUT_SECONDS
+    if prepared.deadline is not None:
+        seconds = max(0.0, min(seconds, (prepared.deadline - datetime.now(timezone.utc)).total_seconds()))
+    deadline = asyncio.timeout(seconds)
     try:
-        async with asyncio.timeout(settings.WORKFLOW_TIMEOUT_SECONDS):
+        async with deadline:
             await _produce_stream_events(
                 channel, orchestrator, context, thread_id, prepared
             )
         applied = True
-    except asyncio.TimeoutError:
-        channel.publish(_stream_timeout_error(thread_id, prepared.command.command_id))
+    except asyncio.TimeoutError as exc:
+        event = _stream_timeout_error(thread_id, prepared.command.command_id) if deadline.expired() else WorkflowEvent(
+            id=0, type="error", thread_id=thread_id,
+            command_id=prepared.command.command_id, data=_public_error_data(exc))
+        await channel.emit(event)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        channel.publish(exc)
+        await channel.emit(WorkflowEvent(id=0, type="error", thread_id=thread_id,
+            command_id=prepared.command.command_id, data=_public_error_data(exc)))
     finally:
         try:
             await _settle_stream_command(
@@ -1009,7 +1268,9 @@ def _start_stream_execution(
     thread_id: str,
     prepared: PreparedWorkflow,
 ) -> tuple[StreamChannel, asyncio.Task[None]]:
-    channel = StreamChannel(asyncio.Queue(), asyncio.Event())
+    channel = StreamChannel(asyncio.Queue(maxsize=1000), asyncio.Event())
+    if hasattr(command_store, "sessions"):
+        channel.journal = RuntimeJournal(command_store.sessions)
     producer = asyncio.create_task(
         _run_stream_execution(
             channel, orchestrator, command_store, context, thread_id, prepared
@@ -1017,6 +1278,10 @@ def _start_stream_execution(
         name=f"workflow:{context.tenant_id}:{thread_id}",
     )
     orchestrator.register_task(context, thread_id, producer)
+    bind = getattr(command_store, "bind", None)
+    if bind is not None:
+        bind(prepared.command.lease_token, producer)
+        execution_fence.set(None)
     return channel, producer
 
 
@@ -1039,7 +1304,15 @@ async def _stream_response(
         repository,
         quota,
         command_store,
+        background=True,
     )
+    from application.automatic_restart import remember_automatic_run
+    try:
+        await remember_automatic_run(command_store, context, prepared)
+    except (Exception, asyncio.CancelledError):
+        orchestrator.finish(context, thread_id)
+        await _release_command_or_http(command_store, context, thread_id, prepared.command)
+        raise
     channel, _producer = _start_stream_execution(
         orchestrator, command_store, context, thread_id, prepared
     )
@@ -1107,14 +1380,19 @@ async def cancel_workflow(
     context: TenantContext = Depends(get_tenant_context),
     orchestrator: NovelOrchestrator = Depends(get_orchestrator),
     repository: PostgresNovelRepository = Depends(get_repository),
+    command_store: WorkflowCommandStore = Depends(get_workflow_command_store),
 ) -> dict[str, str]:
     await _authorize_thread(context, thread_id, repository)
+    request_cancel = getattr(command_store, "cancel", None)
+    remote_cancel = await request_cancel(str(context.tenant_id), thread_id) if request_cancel else False
     cancelled = await orchestrator.cancel(context, thread_id)
     return {
         "thread_id": thread_id,
         "status": (
             "cancelled"
             if cancelled
+            else "cancelling"
+            if remote_cancel
             else "running"
             if orchestrator.is_executing(context, thread_id)
             else "idle"
