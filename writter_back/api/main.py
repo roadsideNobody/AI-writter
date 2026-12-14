@@ -19,6 +19,7 @@ from config import settings
 from infrastructure.command_store.postgres_command_store import PostgresWorkflowCommandStore
 from infrastructure.database.repository import PostgresNovelRepository
 from infrastructure.database.identity_repository import IdentityRepository
+from infrastructure.database.llm_config_repository import LlmConfigRepository
 from infrastructure.memory.postgres_memory import PostgresMemoryAdapter
 from infrastructure.research.library_client import ResearchLibraryClient
 from infrastructure.database.workbench_repository import WorkbenchRepository
@@ -55,6 +56,7 @@ async def _start_workbench(app: FastAPI) -> WorkbenchService:
     service = WorkbenchService(
         WorkbenchRepository(state.repository.async_session), state.repository,
         state.orchestrator, state.quota_service, state.memory_service,
+        llm_config_repository=state.llm_config_repository,
     )
     state.workbench_service = service
     await service.repository.recover_interrupted()
@@ -106,6 +108,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     )
     app.state.repository = repository
     app.state.identity_repository = identity_repository
+    app.state.llm_config_repository = LlmConfigRepository(repository.async_session)
     app.state.auth_service = auth_service
     app.state.quota_service = quota_service
     app.state.memory_service = memory_service

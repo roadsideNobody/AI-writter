@@ -6,8 +6,8 @@ from typing import Any, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 
 from api.dependencies import (
     get_auth_service,
@@ -17,8 +17,10 @@ from api.dependencies import (
 )
 from api.tenant_features import tenant_feature_list
 from application.auth_service import AuthService
+from application.llm_byok import probe_llm_connection
 from config import settings
 from infrastructure.database.identity_repository import IdentityRepository
+from infrastructure.database.llm_config_repository import LlmConfigRepository
 from service.entities.identity import CurrentUser, TenantContext
 
 router = APIRouter()
@@ -39,6 +41,44 @@ class RoleUpdateRequest(BaseModel):
 
 class TenantUpdateRequest(BaseModel):
     name: str
+
+
+class PricingConfigRequest(BaseModel):
+    currency: Literal["CNY", "USD"] = "CNY"
+    input_per_1m: float = Field(default=2.0, ge=0, le=10000)
+    output_per_1m: float = Field(default=3.0, ge=0, le=10000)
+    cached_input_per_1m: float = Field(default=0.5, ge=0, le=10000)
+
+
+class TenantLlmConfigRequest(BaseModel):
+    enabled: bool = False
+    provider: Literal["deepseek", "openai", "anthropic", "openai_compatible"] = "deepseek"
+    base_url: str | None = Field(default="", max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    clear_api_key: bool = False
+    model_name: str | None = Field(default="deepseek-chat", max_length=120)
+    writer_provider: Literal["", "deepseek", "openai", "anthropic", "openai_compatible"] = ""
+    writer_base_url: str | None = Field(default="", max_length=500)
+    writer_api_key: str | None = Field(default=None, max_length=500)
+    clear_writer_api_key: bool = False
+    writer_model_name: str | None = Field(default="", max_length=120)
+    writer_temperature: float = Field(default=0.85, ge=0.1, le=1.5)
+    pricing: PricingConfigRequest | None = None
+
+
+class LlmProbeRequest(BaseModel):
+    provider: Literal["deepseek", "openai", "anthropic", "openai_compatible"] = "deepseek"
+    base_url: str | None = Field(default="", max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    model_name: str = Field(default="deepseek-chat", min_length=1, max_length=120)
+    role: Literal["default", "writer"] = "default"
+
+
+def _llm_repo(request: Request) -> LlmConfigRepository:
+    repo = getattr(request.app.state, "llm_config_repository", None)
+    if repo is None:
+        raise HTTPException(503, "模型配置服务暂不可用")
+    return repo
 
 
 @router.get("")
@@ -67,6 +107,61 @@ async def current_usage(
         "period_start": period_start,
         **details,
     }
+
+
+@router.get("/current/llm-config")
+async def get_llm_config(
+    request: Request,
+    context: TenantContext = Depends(get_tenant_context),
+) -> dict[str, Any]:
+    return await _llm_repo(request).get_public_config(context.tenant_id)
+
+
+@router.put("/current/llm-config")
+async def save_llm_config(
+    payload: TenantLlmConfigRequest,
+    request: Request,
+    context: TenantContext = Depends(get_tenant_context),
+) -> dict[str, Any]:
+    if not context.can_manage_members():
+        raise HTTPException(status_code=403, detail="需要工作区管理员权限才能修改 API 配置")
+    try:
+        return await _llm_repo(request).upsert_config(context.tenant_id, payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/current/llm-config/test")
+async def test_llm_config(
+    payload: LlmProbeRequest,
+    request: Request,
+    context: TenantContext = Depends(get_tenant_context),
+) -> dict[str, Any]:
+    if not context.can_manage_members():
+        raise HTTPException(status_code=403, detail="需要工作区管理员权限才能测试 API 连通性")
+    repo = _llm_repo(request)
+    api_key = await repo.resolve_probe_key(context.tenant_id, payload.api_key, writer=(payload.role == "writer"))
+    if not api_key:
+        raise HTTPException(status_code=422, detail="请先填写 API Key")
+    try:
+        return await probe_llm_connection(
+            provider=payload.provider, api_key=api_key,
+            model=payload.model_name, base_url=payload.base_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        return {"ok": False, "provider": payload.provider, "model": payload.model_name, "error": str(exc)[:240]}
+
+
+@router.get("/current/llm-usage")
+async def llm_usage(
+    request: Request,
+    novel_id: UUID | None = Query(default=None),
+    days: int | None = Query(default=30, ge=0, le=365),
+    context: TenantContext = Depends(get_tenant_context),
+) -> dict[str, Any]:
+    return await _llm_repo(request).usage_report(context.tenant_id, novel_id=novel_id, days=days)
 
 
 @router.get("/current/members")

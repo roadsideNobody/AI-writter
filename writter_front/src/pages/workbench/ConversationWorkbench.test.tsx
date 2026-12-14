@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import ConversationWorkbench from './ConversationWorkbench'
 
-const { api, novelApi } = vi.hoisted(() => ({
+const { api, novelApi, tenantApi } = vi.hoisted(() => ({
   api: {
     overview: vi.fn(), createConversation: vi.fn(), conversation: vi.fn(), renameConversation: vi.fn(),
     createMessage: vi.fn(), job: vi.fn(), stopJob: vi.fn(), retryJob: vi.fn(), streamJob: vi.fn(),
@@ -15,6 +15,7 @@ const { api, novelApi } = vi.hoisted(() => ({
     updateStoryPhase: vi.fn(), updateForeshadowing: vi.fn(), beatsStatus: vi.fn(), planNextChapterBeats: vi.fn(), search: vi.fn(), reindex: vi.fn(),
   },
   novelApi: { list: vi.fn(), chapter: vi.fn(), updateChapter: vi.fn(), exportManuscript: vi.fn() },
+  tenantApi: { getLlmConfig: vi.fn(), saveLlmConfig: vi.fn(), testLlmConfig: vi.fn(), llmUsage: vi.fn() },
 }))
 
 vi.mock('@/components/AppShell', () => ({ AppShell: ({ children }: { children: ReactNode }) => children }))
@@ -23,6 +24,7 @@ vi.mock('@/api/workbench', () => ({
   workbenchErrorMessage: () => '请求失败',
 }))
 vi.mock('@/api/novel', () => ({ novelApi }))
+vi.mock('@/api/auth', () => ({ tenantApi }))
 
 const conversation = { id: 'conversation-1', title: '第一幕讨论', created_at: '2026-10-13T08:00:00Z', updated_at: '2026-10-13T08:00:00Z' }
 const chapterAsset = {
@@ -530,5 +532,33 @@ describe('conversation workbench', () => {
     fireEvent.click(screen.getByRole('button', { name: '暂存并关闭' }))
     fireEvent.click(screen.getByRole('button', { name: /待确认节拍/ }))
     expect(await screen.findByDisplayValue('井口回音')).toBeInTheDocument()
+  })
+
+  it('opens token usage dashboard and custom BYOK API configuration drawer with connectivity test', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    tenantApi.llmUsage.mockResolvedValue({
+      pricing: { currency: 'CNY', input_per_1m: 2, output_per_1m: 3, cached_input_per_1m: 0.5 },
+      summary: { calls: 4, prompt_tokens: 20000, completion_tokens: 5000, cached_tokens: 4000, total_tokens: 25000, elapsed_ms: 48000, avg_elapsed_ms: 12000, estimated_cost: 0.053 },
+      by_action: [{ action: 'write', calls: 2, prompt_tokens: 12000, completion_tokens: 4000, cached_tokens: 2000, total_tokens: 16000, estimated_cost: 0.035 }],
+      recent: [{ id: 'u1', novel_id: 'novel-1', action: 'write', provider: 'deepseek', model: 'deepseek-chat', source: 'byok', prompt_tokens: 6000, completion_tokens: 2000, cached_tokens: 1000, total_tokens: 8000, estimated: false, elapsed_ms: 11000, status: 'ok', estimated_cost: 0.017, created_at: '2026-12-14T08:00:00Z' }],
+    })
+    tenantApi.getLlmConfig.mockResolvedValue({
+      enabled: false, provider: 'deepseek', base_url: '', has_api_key: true, api_key_hint: 'sk-20****b2b1',
+      model_name: 'deepseek-chat', writer_provider: '', writer_base_url: '', has_writer_api_key: false,
+      writer_api_key_hint: '', writer_model_name: '', writer_temperature: 0.85,
+      pricing: { currency: 'CNY', input_per_1m: 2, output_per_1m: 3, cached_input_per_1m: 0.5 },
+    })
+    tenantApi.testLlmConfig.mockResolvedValue({ ok: true, provider: 'deepseek', model: 'deepseek-chat', latency_ms: 420, reply_preview: 'OK' })
+
+    mount()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Token 费用统计' }))
+    expect((await screen.findAllByText('¥0.053')).length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('自有API')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /API 与单价设置/ }))
+    expect(await screen.findByText(/sk-20\*\*\*\*b2b1/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /测试主模型连通性/ }))
+    expect(await screen.findByText(/连通成功 · deepseek-chat · 延迟 420ms/)).toBeInTheDocument()
   })
 })

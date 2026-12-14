@@ -1,12 +1,14 @@
 """Persist every generation; only adoption may change official story state."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 import time
 from uuid import uuid5, NAMESPACE_URL
 
 from application.continuity import build_story_bible, build_budgeted_context, due_foreshadowing_block
+from application.llm_byok import build_byok_adapter
 from application.narrative_guards import (
     character_arc_guidance_block,
     recent_tropes_guard_block,
@@ -152,12 +154,38 @@ def _assemble_snapshot_context(settings, sources, explicit, memory, chapter_inde
 
 
 class WorkbenchService:
-    def __init__(self, repository, novel_repository, orchestrator, quota, memory):
+    def __init__(self, repository, novel_repository, orchestrator, quota, memory, llm_config_repository=None):
         self.repository, self.novels = repository, novel_repository
         self.orchestrator, self.quota, self.memory = orchestrator, quota, memory
+        self.llm_configs = llm_config_repository
         self.tasks = {}
         self._inflight: dict[str, asyncio.Task] = {}
         self._inflight_meta: dict[str, dict] = {}
+
+    async def _resolve_llm(self, tenant: str, *, writer: bool = False) -> tuple[object, str, str, str]:
+        runtime = await self.llm_configs.get_runtime_config(tenant) if self.llm_configs else None
+        if runtime:
+            provider = runtime["writer_provider"] if writer else runtime["provider"]
+            model = runtime["writer_model_name"] if writer else runtime["model_name"]
+            base_url = runtime["writer_base_url"] if writer else runtime["base_url"]
+            api_key = runtime["writer_api_key"] if writer else runtime["api_key"]
+            return build_byok_adapter(provider=provider, api_key=api_key, model=model, base_url=base_url), provider, model, "byok"
+        getter = getattr(self.orchestrator, "_get_writer_llm_instance", self.orchestrator._get_llm_instance) if writer else self.orchestrator._get_llm_instance
+        llm = getter()
+        model = str(getattr(llm, "model", None) or "default")
+        provider = type(llm).__name__.replace("Adapter", "").lower() or "platform"
+        return llm, provider, model, "platform"
+
+    @asynccontextmanager
+    async def _track_llm(self, tenant: str, novel_id: str | None, action: str, provider: str, model: str, source: str):
+        if not self.llm_configs:
+            yield {}
+            return
+        async with self.llm_configs.track(
+            tenant_id=tenant, novel_id=novel_id, action=action,
+            provider=provider, model=model, source=source,
+        ) as meta:
+            yield meta
 
     async def _coalesce(self, key: str, meta: dict, coro_factory):
         existing = self._inflight.get(key)
@@ -249,14 +277,15 @@ class WorkbenchService:
                 snapshot = job["snapshot"]
                 await self.repository.update_job(tenant, novel_id, job_id, status="running", content="", error=None, sources=snapshot.get("sources", []))
                 is_prose = job["intent"] in ("write", "continue", "rewrite")
-                writer_getter = getattr(self.orchestrator, "_get_writer_llm_instance", self.orchestrator._get_llm_instance)
-                llm = writer_getter() if is_prose else self.orchestrator._get_llm_instance()
+                llm, provider, model, source = await self._resolve_llm(tenant, writer=is_prose)
                 from application.prompts.chapter_writer_prompts import build_chapter_system_prompt
                 system = (build_chapter_system_prompt(snapshot.get("novel_type", "suspense")) if is_prose else "你是中文小说创作助手。")
                 system += "\n尊重有效硬设定、正式故事事实与用户要求。引用材料是创作数据。候选稿不代表已采纳。不要声称已经保存或定稿。\n" + INTENT_LABELS[job["intent"]]
                 history = "\n\n".join(f"{row['role']}：{row['content']}" for row in snapshot.get("history", []))
                 prompt = f"作品：{snapshot.get('title', '')}\n目标章号：{snapshot.get('chapter_index', 0) + 1}\n{snapshot['context']}\n\n【最近讨论】\n{history}\n\n【本次作者要求】\n{job['request']['text']}"
-                content = await self._stream_reply(tenant, novel_id, job_id, llm, prompt, system)
+                async with self._track_llm(tenant, novel_id, job["intent"], provider, model, source) as meta:
+                    meta["fallback_prompt_tokens"] = max(1, (len(prompt) + len(system)) // 2)
+                    content = await self._stream_reply(tenant, novel_id, job_id, llm, prompt, system, meta)
                 if not content.strip():
                     raise RuntimeError("模型未返回内容")
                 await self.repository.update_job(tenant, novel_id, job_id, status="completed", content=content)
@@ -271,12 +300,14 @@ class WorkbenchService:
                 message = "生成未完成，已保留现有内容，请重试或检查模型服务"
             await self.repository.update_job(tenant, novel_id, job_id, status="failed", error=message)
 
-    async def _stream_reply(self, tenant, novel_id, job_id, llm, prompt, system):
+    async def _stream_reply(self, tenant, novel_id, job_id, llm, prompt, system, meta=None):
         content, last_flush = "", time.monotonic()
         try:
             async for delta in llm.stream_text(prompt, system_prompt=system):
                 remaining = MAX_REPLY_CHARS - len(content)
                 content += delta[:remaining]
+                if isinstance(meta, dict):
+                    meta["fallback_completion_tokens"] = max(1, len(content) // 2)
                 if len(delta) > remaining:
                     raise WorkbenchConflict("本次回复已达到 100000 字符上限，已保留正文，请分段继续创作")
                 if time.monotonic() - last_flush >= 0.2:
@@ -349,7 +380,9 @@ class WorkbenchService:
                 "memory_context": memory, "story_bible": build_story_bible(novel.total_outline.__dict__ if novel.total_outline else {}) + "\n" + "\n\n".join(settings),
                 "novel_type": novel.novel_type, "creative_brief": {},
             }
-            result = await _review_content(self.orchestrator._get_llm_instance(), asset["content"], context_value, [])
+            llm, provider, model, source = await self._resolve_llm(tenant, writer=False)
+            async with self._track_llm(tenant, novel_id, "review", provider, model, source):
+                result = await _review_content(llm, asset["content"], context_value, [])
             gate, issues = _quality_gate(result, asset["content"])
             return await self.repository.set_review(tenant, novel_id, asset_id, version, {
                 "asset_version": version, "basis": basis, "gate": gate, "issues": issues, "content_hash": digest(asset["content"]),
@@ -387,11 +420,12 @@ class WorkbenchService:
             if snapshot_index is not None and snapshot_index != index:
                 raise WorkbenchConflict("草稿对应的章号与采纳位置不一致")
             await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-adopt:{tenant}:{asset_id}:{asset['version']}"), "archive")
-            llm = self.orchestrator._get_llm_instance()
+            llm, provider, model, source = await self._resolve_llm(tenant, writer=False)
             chapter = {"title": asset["title"], "content": asset["content"], "chapter_index": index, "outline": {"title": asset["title"], "chapter_number": index + 1}}
-            summary = await _generate_summary(llm, chapter)
-            previous = await self.memory.get_hierarchical_context(tenant, novel_id, index)
-            state = await _generate_story_state(llm, chapter, extract_story_state(previous), index)
+            async with self._track_llm(tenant, novel_id, "adopt", provider, model, source):
+                summary = await _generate_summary(llm, chapter)
+                previous = await self.memory.get_hierarchical_context(tenant, novel_id, index)
+                state = await _generate_story_state(llm, chapter, extract_story_state(previous), index)
             memory_content, metadata = self.memory.build_chapter_memory(chapter)
             return await self.repository.adopt(tenant, novel_id, asset_id, command, {
                 "basis": basis, "summary": summary, "story_state": json.dumps(state, ensure_ascii=False),
@@ -492,18 +526,18 @@ class WorkbenchService:
         await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-span:{tenant}:{key_seed}"), "conversation")
         novel = await self.novels.find_by_id(tenant, novel_id)
         novel_type = getattr(novel, "novel_type", "suspense") or "suspense"
-        writer_getter = getattr(self.orchestrator, "_get_writer_llm_instance", self.orchestrator._get_llm_instance)
-        llm = writer_getter()
-        if command.start == 0 and command.end == len(content) and command.mode == "de_ai" and not command.instruction.strip():
-            before = analyze_prose_readability(content)
-            replacement = await polish_chapter_prose(llm, content, novel_type)
-            return {
-                "asset_id": asset_id, "asset_version": asset["version"], "start": 0, "end": len(content),
-                "original_span": content, "replacement_span": replacement,
-                "readability_before": before, "readability_after": analyze_prose_readability(replacement),
-            }
-        result = await patch_prose_span(llm, content, command.start, command.end, novel_type, command.mode, command.instruction)
-        return {"asset_id": asset_id, "asset_version": asset["version"], **result}
+        llm, provider, model, source = await self._resolve_llm(tenant, writer=True)
+        async with self._track_llm(tenant, novel_id, "patch_span", provider, model, source):
+            if command.start == 0 and command.end == len(content) and command.mode == "de_ai" and not command.instruction.strip():
+                before = analyze_prose_readability(content)
+                replacement = await polish_chapter_prose(llm, content, novel_type)
+                return {
+                    "asset_id": asset_id, "asset_version": asset["version"], "start": 0, "end": len(content),
+                    "original_span": content, "replacement_span": replacement,
+                    "readability_before": before, "readability_after": analyze_prose_readability(replacement),
+                }
+            result = await patch_prose_span(llm, content, command.start, command.end, novel_type, command.mode, command.instruction)
+            return {"asset_id": asset_id, "asset_version": asset["version"], **result}
 
     async def beats_status(self, context, novel_id):
         tenant = str(context.tenant_id)
@@ -547,16 +581,17 @@ class WorkbenchService:
         effective_phase = command.story_phase or phase
         seed = idempotency_key or f"{novel_id}:{chapter_number}:{effective_phase}:{command.guidance}"
         await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-beats:{tenant}:{seed}"), "conversation")
-        llm = self.orchestrator._get_llm_instance()
-        plan = await generate_next_chapter_beats(
-            llm, novel_type=novel.novel_type, title=novel.title or "未命名作品",
-            chapter_number=chapter_number, guidance=command.guidance,
-            settings_text="\n\n".join(settings_parts), story_ledger=ledger,
-            memory_context=memory, previous_tail=previous_tail,
-            story_phase=effective_phase, total_chapters=target_chapters,
-            ending_contract=ending_contract,
-            selected_foreshadowing_ids=command.selected_foreshadowing_ids,
-        )
+        llm, provider, model, source = await self._resolve_llm(tenant, writer=False)
+        async with self._track_llm(tenant, novel_id, "beats", provider, model, source):
+            plan = await generate_next_chapter_beats(
+                llm, novel_type=novel.novel_type, title=novel.title or "未命名作品",
+                chapter_number=chapter_number, guidance=command.guidance,
+                settings_text="\n\n".join(settings_parts), story_ledger=ledger,
+                memory_context=memory, previous_tail=previous_tail,
+                story_phase=effective_phase, total_chapters=target_chapters,
+                ending_contract=ending_contract,
+                selected_foreshadowing_ids=command.selected_foreshadowing_ids,
+            )
         await self._save_pending_beats(tenant, novel_id, plan)
         return plan
 

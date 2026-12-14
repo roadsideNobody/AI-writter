@@ -519,3 +519,49 @@ class StoryFactAssertionModel(Base):
     value_text = Column(Text, nullable=True)
     evidence = Column(JSONB, nullable=False)
     chapter_number = Column(Integer, nullable=False)
+
+
+class TenantLlmConfigModel(Base):
+    __tablename__ = "tenant_llm_configs"
+
+    tenant_id = Column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True
+    )
+    enabled = Column(Boolean, nullable=False, default=False)
+    provider = Column(String(32), nullable=False, default="deepseek")
+    base_url = Column(Text, nullable=True)
+    api_key_encrypted = Column(Text, nullable=True)
+    api_key_hint = Column(String(32), nullable=True)
+    model_name = Column(String(120), nullable=True)
+    writer_provider = Column(String(32), nullable=True)
+    writer_base_url = Column(Text, nullable=True)
+    writer_api_key_encrypted = Column(Text, nullable=True)
+    writer_api_key_hint = Column(String(32), nullable=True)
+    writer_model_name = Column(String(120), nullable=True)
+    writer_temperature = Column(String(16), nullable=True)
+    pricing = Column(JSONB, nullable=False, default=dict)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+
+class LlmUsageRecordModel(Base):
+    __tablename__ = "llm_usage_records"
+    __table_args__ = (
+        Index("ix_llm_usage_tenant_created", "tenant_id", "created_at"),
+        Index("ix_llm_usage_novel_created", "tenant_id", "novel_id", "created_at"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    novel_id = Column(UUID(as_uuid=True), nullable=True)
+    action = Column(String(32), nullable=False)
+    provider = Column(String(32), nullable=False)
+    model = Column(String(120), nullable=False)
+    source = Column(String(16), nullable=False, default="platform")
+    prompt_tokens = Column(Integer, nullable=False, default=0)
+    completion_tokens = Column(Integer, nullable=False, default=0)
+    cached_tokens = Column(Integer, nullable=False, default=0)
+    total_tokens = Column(Integer, nullable=False, default=0)
+    estimated = Column(Boolean, nullable=False, default=False)
+    elapsed_ms = Column(Integer, nullable=False, default=0)
+    status = Column(String(16), nullable=False, default="ok")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)

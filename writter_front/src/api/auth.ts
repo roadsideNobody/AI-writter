@@ -1,5 +1,18 @@
 import { apiClient } from './client'
-import type { AdminTenant, AdminUser, AuthSession, QuotaUsage, TenantMember, TenantRole, TenantSummary } from '@/types/auth'
+import type {
+  AdminTenant,
+  AdminUser,
+  AuthSession,
+  LlmProbeResult,
+  LlmProviderOption,
+  LlmUsageReport,
+  QuotaUsage,
+  TenantLlmConfig,
+  TenantLlmConfigUpdate,
+  TenantMember,
+  TenantRole,
+  TenantSummary,
+} from '@/types/auth'
 
 async function data<T>(request: Promise<{ data: T }>): Promise<T> {
   return (await request).data
@@ -32,6 +45,18 @@ export const tenantApi = {
   transferOwnership: (userId: string) => apiClient.post(`/v1/tenants/current/ownership/${userId}`),
   removeMember: (userId: string) => apiClient.delete(`/v1/tenants/current/members/${userId}`),
   leave: () => apiClient.delete('/v1/tenants/current/membership'),
+  getLlmConfig: () => data<TenantLlmConfig>(apiClient.get('/v1/tenants/current/llm-config')),
+  saveLlmConfig: (payload: TenantLlmConfigUpdate) =>
+    data<TenantLlmConfig>(apiClient.put('/v1/tenants/current/llm-config', payload)),
+  testLlmConfig: (payload: {
+    provider: LlmProviderOption
+    base_url?: string
+    api_key?: string
+    model_name: string
+    role?: 'default' | 'writer'
+  }) => data<LlmProbeResult>(apiClient.post('/v1/tenants/current/llm-config/test', payload)),
+  llmUsage: (params?: { novel_id?: string; days?: number }) =>
+    data<LlmUsageReport>(apiClient.get('/v1/tenants/current/llm-usage', { params })),
 }
 
 export const adminApi = {

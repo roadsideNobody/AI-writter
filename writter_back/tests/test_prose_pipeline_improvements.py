@@ -446,3 +446,35 @@ async def test_workbench_beats_coalesces_concurrent_requests_and_persists_pendin
     final_status = await svc.beats_status(ctx, str(novel.id))
     assert final_status["running"] is False
     assert final_status["plan"]["title"] == "二更井声"
+
+
+def test_byok_crypto_ssrf_and_cost_estimation() -> None:
+    from application.llm_byok import (
+        decrypt_api_key,
+        encrypt_api_key,
+        estimate_cost,
+        mask_api_key,
+        validate_base_url,
+    )
+
+    secret = b"unit-test-master-secret-key-32-bytes"
+    token = encrypt_api_key("sk-test-1234567890abcdef", secret=secret)
+    assert token.startswith("enc:v1:")
+    assert decrypt_api_key(token, secret=secret) == "sk-test-1234567890abcdef"
+    assert mask_api_key("sk-test-1234567890abcdef") == "sk-t****cdef"
+    with pytest.raises(ValueError):
+        decrypt_api_key(token[:-2] + "AA", secret=secret)
+
+    assert validate_base_url("https://api.deepseek.com/v1/", resolve_dns=False) == "https://api.deepseek.com/v1"
+    for bad in ("http://api.openai.com/v1", "https://127.0.0.1/v1", "https://169.254.169.254/latest", "https://localhost:8000"):
+        with pytest.raises(ValueError):
+            validate_base_url(bad, resolve_dns=False)
+
+    cost = estimate_cost(
+        prompt_tokens=1_000_000,
+        completion_tokens=500_000,
+        cached_tokens=400_000,
+        pricing={"currency": "CNY", "input_per_1m": 2.0, "output_per_1m": 3.0, "cached_input_per_1m": 0.5},
+    )
+    # 0.6M * 2.0 + 0.4M * 0.5 + 0.5M * 3.0 = 1.2 + 0.2 + 1.5 = 2.9
+    assert cost == 2.9

@@ -1,7 +1,8 @@
-import { CopyOutlined, DeleteOutlined, LinkOutlined, SwapOutlined, TeamOutlined } from '@ant-design/icons'
+import { ApiOutlined, CopyOutlined, DeleteOutlined, LinkOutlined, SwapOutlined, TeamOutlined } from '@ant-design/icons'
 import { App, Button, Form, Input, Select, Table, Tag } from 'antd'
 import { useEffect, useState } from 'react'
 import { AppShell } from '@/components/AppShell'
+import { LlmConfigPanel } from '@/components/llm/LlmConfigPanel'
 import { authApi, tenantApi } from '@/api/auth'
 import { currentTenant, useAuthStore } from '@/stores/authStore'
 import type { TenantMember, TenantRole } from '@/types/auth'
@@ -98,6 +99,13 @@ export default function TenantSettings() {
               <Button icon={<LinkOutlined />} onClick={() => void createInvite()}>生成邀请链接</Button>
               {inviteLink && <Input value={inviteLink} readOnly addonAfter={<Button type="text" icon={<CopyOutlined />} onClick={() => void copyInvite()} aria-label="复制邀请链接" />} />}
             </div>
+          </section>
+        )}
+
+        {canManage && (
+          <section className="member-section" style={{ marginTop: 20 }}>
+            <div className="section-title"><ApiOutlined /><div><h2>自定义 API 与读写双模型（BYOK）</h2><p>支持直接配置自己的 DeepSeek / OpenAI / Claude 或兼容中转 API，密钥加密保存</p></div></div>
+            <LlmConfigPanel />
           </section>
         )}
 

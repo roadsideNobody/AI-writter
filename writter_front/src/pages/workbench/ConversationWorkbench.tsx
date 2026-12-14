@@ -1,5 +1,7 @@
 import {
+  ApiOutlined,
   ArrowLeftOutlined,
+  BarChartOutlined,
   BookOutlined,
   BulbOutlined,
   CheckCircleOutlined,
@@ -43,6 +45,8 @@ import { Link, useParams } from 'react-router'
 import { createIdempotencyKey } from '@/api/idempotency'
 import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
 import { AppShell } from '@/components/AppShell'
+import { LlmConfigPanel } from '@/components/llm/LlmConfigPanel'
+import { UsageDashboardDrawer } from '@/components/llm/UsageDashboardDrawer'
 import { useAuthStore } from '@/stores/authStore'
 import type { ChapterSummary } from '@/types/novel'
 import type {
@@ -430,6 +434,8 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const [beatsStartedAt, setBeatsStartedAt] = useState<number>()
   const [beatsElapsed, setBeatsElapsed] = useState(0)
   const [assetActivity, setAssetActivity] = useState<string>()
+  const [usageOpen, setUsageOpen] = useState(false)
+  const [llmConfigOpen, setLlmConfigOpen] = useState(false)
   const [canvasAssetId, setCanvasAssetId] = useState<string>()
   const [publishingId, setPublishingId] = useState<string>()
   const [phaseUpdating, setPhaseUpdating] = useState(false)
@@ -852,6 +858,12 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               }}
             />
           </Tooltip>
+          <Tooltip title="查看 Token 消耗与预估 API 费用">
+            <Button size="small" type="text" aria-label="Token 费用统计" icon={<BarChartOutlined />} onClick={() => setUsageOpen(true)} />
+          </Tooltip>
+          <Tooltip title="配置自定义 API Key 与读写双模型">
+            <Button size="small" type="text" aria-label="配置自定义API" icon={<ApiOutlined />} onClick={() => setLlmConfigOpen(true)} />
+          </Tooltip>
           <Tooltip title={layout.nightMode ? '切换日间暖纸模式' : '切换夜间护眼模式'}>
             <Button
               size="small"
@@ -1025,6 +1037,22 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
         onRequestBeats={requestNextChapterBeats}
         onGenerate={(compiledPrompt) => send(compiledPrompt, 'write')}
       />
+      <UsageDashboardDrawer
+        novelId={novelId}
+        chapterCount={overview.chapters.length}
+        open={usageOpen}
+        onClose={() => setUsageOpen(false)}
+        onOpenConfig={() => setLlmConfigOpen(true)}
+      />
+      <Drawer
+        title={<Space><ApiOutlined /><span>自定义 API 与读写双模型配置</span></Space>}
+        open={llmConfigOpen}
+        onClose={() => setLlmConfigOpen(false)}
+        size="large"
+        destroyOnHidden
+      >
+        <LlmConfigPanel onSaved={() => setLlmConfigOpen(false)} />
+      </Drawer>
     </main>
   </AppShell>
 }
