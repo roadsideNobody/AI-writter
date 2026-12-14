@@ -19,7 +19,10 @@ describe('simple novel creation', () => {
     api.genreTaxonomy.mockResolvedValue([{ value: 'suspense', label: '悬疑', description: '谜团驱动', subgenres: [], reader_experiences: [], pace_options: [], prompt_axes: {} }])
     api.planningOptions.mockResolvedValue({
       constraints: { min_chapters: 1, max_chapters: 200, min_chapter_words: 3000, max_chapter_words: 7000, default_tolerance_ratio: 0.1, default_lock_window: 5 },
-      presets: [{ preset: 'short', label: '短篇', target_chapters: 12, target_total_words: 50400, target_volumes: 1 }],
+      presets: [
+        { preset: 'short', label: '短篇', target_chapters: 12, target_total_words: 50400, target_volumes: 1 },
+        { preset: 'medium', label: '中篇', target_chapters: 40, target_total_words: 168000, target_volumes: 2 },
+      ],
     })
     api.create.mockResolvedValue({ novel_id: 'novel-7', thread_id: 'thread-7', status: 'draft' })
     const router = createMemoryRouter([
@@ -29,13 +32,15 @@ describe('simple novel creation', () => {
     render(<App><RouterProvider router={router} /></App>)
 
     await screen.findByRole('combobox', { name: '小说类型' })
+    expect(screen.queryByRole('link', { name: /高级创建/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('中篇 (40章)'))
     await userEvent.type(screen.getByRole('textbox', { name: '作品名' }), '雾站来信')
     await userEvent.type(screen.getByRole('textbox', { name: '故事起点' }), '一封晚到十年的信让两位旧友在雨夜重逢。')
     fireEvent.click(screen.getByRole('button', { name: '创建并开始讨论' }))
 
     await waitFor(() => expect(api.create).toHaveBeenCalledWith(expect.objectContaining({
       novel_type: 'suspense', title: '雾站来信', summary: '一封晚到十年的信让两位旧友在雨夜重逢。',
-      planning: { preset: 'short', target_chapters: 12, target_total_words: 50400 },
+      planning: { preset: 'medium', target_chapters: 40, target_total_words: 168000 },
     })))
     expect(await screen.findByText('conversation target')).toBeInTheDocument()
   })

@@ -39,7 +39,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Link, Navigate, useLocation, useParams } from 'react-router'
+import { Link, useParams } from 'react-router'
 import { createIdempotencyKey } from '@/api/idempotency'
 import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
 import { AppShell } from '@/components/AppShell'
@@ -405,9 +405,6 @@ function ConversationComposer({
 
 export default function ConversationWorkbench() {
   const { novelId = '' } = useParams<{ novelId: string }>()
-  const location = useLocation()
-  const state = location.state as { startInput?: unknown } | null
-  if (state?.startInput) return <Navigate to={`/novels/${novelId}/studio`} state={location.state} replace />
   return <ConversationWorkbenchView novelId={novelId} />
 }
 
@@ -680,10 +677,10 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const showRight = !focusMode && layout.rightOpen
 
   if (fatalError) return <AppShell><Result status="error" title="工作台无法加载" subTitle={fatalError}
-    extra={<Space><Button onClick={() => window.location.reload()}>重新加载</Button><Link to={`/novels/${novelId}/studio`}>进入原工作台</Link></Space>} /></AppShell>
+    extra={<Space><Button onClick={() => window.location.reload()}>重新加载</Button><Link to="/"><Button>返回书架</Button></Link></Space>} /></AppShell>
   if (overviewLoading || !overview) return <AppShell><div className="workbench-loading"><Skeleton active paragraph={{ rows: 12 }} /></div></AppShell>
-  if (!overview.enabled) return <AppShell><Result status="info" title="对话工作台暂未启用"
-    extra={<Link to={`/novels/${novelId}/studio`}><Button type="primary">进入原工作台</Button></Link>} /></AppShell>
+  if (!overview.enabled) return <AppShell><Result status="info" title="创作工作台暂未启用"
+    extra={<Link to="/"><Button type="primary">返回书架</Button></Link>} /></AppShell>
 
   return <AppShell minimal hideHeader>
     <main
@@ -760,9 +757,6 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               icon={layout.nightMode ? <SunOutlined /> : <MoonOutlined />}
               onClick={() => setLayout((prev) => ({ ...prev, nightMode: !prev.nightMode }))}
             />
-          </Tooltip>
-          <Tooltip title="切换到全自动分步写书流水线">
-            <Link to={`/novels/${novelId}/studio`}><Button size="small" icon={<BookOutlined />}>自动流水线</Button></Link>
           </Tooltip>
         </div>
       </header>

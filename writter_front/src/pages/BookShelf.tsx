@@ -1,11 +1,10 @@
-import { App, Button, Empty, Input, Popover, Progress, Segmented, Skeleton } from 'antd'
-import { CheckOutlined, DeleteOutlined, EditOutlined, PlusOutlined, SearchOutlined, SelectOutlined, SettingOutlined } from '@ant-design/icons'
+import { App, Button, Empty, Input, Progress, Segmented, Skeleton } from 'antd'
+import { CheckOutlined, DeleteOutlined, EditOutlined, PlusOutlined, SearchOutlined, SelectOutlined } from '@ant-design/icons'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { AppShell } from '@/components/AppShell'
 import { novelApi } from '@/api/novel'
 import { useGenreTaxonomy } from '@/hooks/useGenreTaxonomy'
-import { useNovelStore } from '@/stores/novelStore'
 import type { NovelResponse } from '@/types/novel'
 import { currentTenant } from '@/stores/authStore'
 import { filterNovels, type ShelfStatusFilter } from './bookShelfUtils'
@@ -13,8 +12,6 @@ import { filterNovels, type ShelfStatusFilter } from './bookShelfUtils'
 export default function BookShelf() {
   const navigate = useNavigate()
   const { message, modal } = App.useApp()
-  const autoMode = useNovelStore((state) => state.autoMode)
-  const setAutoMode = useNovelStore((state) => state.setAutoMode)
   const [novels, setNovels] = useState<NovelResponse[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(false)
@@ -76,26 +73,9 @@ export default function BookShelf() {
           <div>
             <h1>作品管理</h1>
             <p>
-              我的作品{!loading && !loadError ? ` · 共 ${novels.length} 部 · 默认进入对话创作工作台` : ''}
+              我的作品{!loading && !loadError ? ` · 共 ${novels.length} 部` : ''}
             </p>
           </div>
-          <Popover
-            trigger="click"
-            placement="bottomRight"
-            title="旧工作台默认执行模式"
-            content={(
-              <div className="shelf-controls">
-                <label>仅影响原自动流程工作台的新任务</label>
-                <Segmented
-                  value={autoMode ? 'auto' : 'manual'}
-                  onChange={(value) => setAutoMode(value === 'auto')}
-                  options={[{ label: '逐步确认', value: 'manual' }, { label: '自动推进', value: 'auto' }]}
-                />
-              </div>
-            )}
-          >
-            <Button type="text" icon={<SettingOutlined />}>旧工作台偏好</Button>
-          </Popover>
         </section>
 
         <div className="shelf-toolbar">

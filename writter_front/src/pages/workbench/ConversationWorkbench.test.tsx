@@ -62,19 +62,14 @@ beforeEach(() => { vi.spyOn(window, 'getComputedStyle').mockImplementation((elem
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.clearAllMocks() })
 
 describe('conversation workbench', () => {
-  it('hands advanced creation state to the original studio route', async () => {
+  it('keeps the workspace unified without exposing legacy studio links', async () => {
     api.overview.mockResolvedValue(overview())
-    const startInput = { novel_id: 'novel-1', novel_type: 'suspense' }
-    const router = createMemoryRouter([
-      { path: '/novels/:novelId', element: <ConversationWorkbench /> },
-      { path: '/novels/:novelId/studio', element: <div>legacy studio target</div> },
-    ], { initialEntries: [{ pathname: '/novels/novel-1', state: { startInput } }] })
-    render(<ConfigProvider theme={{ token: { motion: false } }}><App><RouterProvider router={router} /></App></ConfigProvider>)
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
 
-    expect(await screen.findByText('legacy studio target')).toBeInTheDocument()
-    expect(router.state.location).toMatchObject({
-      pathname: '/novels/novel-1/studio', state: { startInput },
-    })
+    mount()
+
+    expect(await screen.findByRole('heading', { name: '雾站来信' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /原工作台|自动流水线/ })).not.toBeInTheDocument()
   })
 
   it('sends the selected asset as an explicit reference and restores message jobs', async () => {

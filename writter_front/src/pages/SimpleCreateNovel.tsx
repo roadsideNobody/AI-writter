@@ -1,7 +1,7 @@
-import { ArrowLeftOutlined, ArrowRightOutlined, SettingOutlined } from '@ant-design/icons'
-import { Alert, App, Button, Form, Input, Select, Skeleton } from 'antd'
+import { ArrowLeftOutlined, ArrowRightOutlined } from '@ant-design/icons'
+import { Alert, App, Button, Form, Input, Segmented, Select, Skeleton } from 'antd'
 import { useEffect, useState } from 'react'
-import { Link, useNavigate } from 'react-router'
+import { useNavigate } from 'react-router'
 import { novelApi } from '@/api/novel'
 import { AppShell } from '@/components/AppShell'
 import type { GenreProfile, PlanningPresetOption } from '@/types/novel'
@@ -18,7 +18,8 @@ export default function SimpleCreateNovel() {
   const { message } = App.useApp()
   const [form] = Form.useForm<SimpleCreationValues>()
   const [genres, setGenres] = useState<GenreProfile[]>([])
-  const [shortPlan, setShortPlan] = useState<PlanningPresetOption>()
+  const [presets, setPresets] = useState<PlanningPresetOption[]>([])
+  const [selectedPreset, setSelectedPreset] = useState<string>('short')
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -29,15 +30,18 @@ export default function SimpleCreateNovel() {
       if (controller.signal.aborted) return
       const plan = options.presets.find((item) => item.preset === 'short') || options.presets[0]
       setGenres(profiles)
-      setShortPlan(plan)
+      setPresets(options.presets)
+      if (plan) setSelectedPreset(plan.preset)
       if (profiles[0]) form.setFieldValue('novel_type', profiles[0].value)
     }).catch(() => { if (!controller.signal.aborted) setLoadError(true) })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
   }, [form])
 
+  const activePlan = presets.find((item) => item.preset === selectedPreset) || presets[0]
+
   const submit = async (values: SimpleCreationValues) => {
-    if (!shortPlan) return
+    if (!activePlan) return
     setSubmitting(true)
     try {
       const result = await novelApi.create({
@@ -45,12 +49,12 @@ export default function SimpleCreateNovel() {
         title: values.title.trim(),
         summary: values.summary.trim(),
         planning: {
-          preset: shortPlan.preset,
-          target_chapters: shortPlan.target_chapters,
-          target_total_words: shortPlan.target_total_words,
+          preset: activePlan.preset,
+          target_chapters: activePlan.target_chapters,
+          target_total_words: activePlan.target_total_words,
         },
         total_outline: {
-          total_chapters: shortPlan.target_chapters,
+          total_chapters: activePlan.target_chapters,
           creative_brief: {
             core_premise: values.summary.trim(),
             genre_context: { main_type: values.novel_type },
@@ -73,9 +77,9 @@ export default function SimpleCreateNovel() {
           <div className="simple-create-heading">
             <span>NEW STORY</span>
             <h1 id="simple-create-title">从一个故事起点开始</h1>
-            <p>先建立作品，进入对话工作台后再逐步完善设定、角色和章节。</p>
+            <p>先定书名、题材与篇幅，进入工作台后即可用三步节拍直接开写并自动追踪故事账本。</p>
           </div>
-          {loadError && <Alert type="error" showIcon message="创建选项读取失败，请确认服务可用后重试" />}
+          {loadError && <Alert type="error" showIcon title="创建选项读取失败，请确认服务可用后重试" />}
           {loading ? <Skeleton active paragraph={{ rows: 5 }} /> : <Form form={form} layout="vertical" requiredMark={false}
             onFinish={(values) => void submit(values)}>
             <Form.Item name="title" label="作品名" rules={[{ required: true, message: '请填写作品名' }]}>
@@ -84,20 +88,33 @@ export default function SimpleCreateNovel() {
             <Form.Item name="novel_type" label="小说类型" rules={[{ required: true, message: '请选择小说类型' }]}>
               <Select size="large" options={genres.map((item) => ({ value: item.value, label: item.label }))} />
             </Form.Item>
+            {presets.length > 1 && (
+              <Form.Item label="预期篇幅">
+                <Segmented
+                  aria-label="预期篇幅"
+                  block
+                  value={activePlan?.preset}
+                  onChange={(value) => setSelectedPreset(String(value))}
+                  options={presets.map((item) => ({
+                    value: item.preset,
+                    label: `${item.label} (${item.target_chapters}章)`,
+                  }))}
+                />
+              </Form.Item>
+            )}
             <Form.Item name="summary" label="故事起点" rules={[{ required: true, message: '写下一句话故事起点' }]}>
               <Input.TextArea rows={6} maxLength={800} showCount placeholder="谁，在什么处境里，遇到了什么无法回避的变化？" />
             </Form.Item>
-            <div className="simple-create-actions">
-              <Link to="/novels/new/advanced"><SettingOutlined /> 高级创建</Link>
+            <div className="simple-create-actions" style={{ justifyContent: 'flex-end' }}>
               <Button type="primary" size="large" htmlType="submit" loading={submitting}
-                aria-label="创建并开始讨论" disabled={!shortPlan} icon={<ArrowRightOutlined />} iconPlacement="end">创建并开始讨论</Button>
+                aria-label="创建并开始讨论" disabled={!activePlan} icon={<ArrowRightOutlined />} iconPlacement="end">创建并进入工作台</Button>
             </div>
           </Form>}
         </section>
         <aside className="simple-create-note" aria-label="创建方案">
-          <strong>当前方案</strong>
-          <ol><li>短篇结构</li><li>对话推进</li><li>人工采用章节</li></ol>
-          {shortPlan && <small>默认以 {shortPlan.target_chapters} 章短篇方案建立，可在后续规划中调整。</small>}
+          <strong>创作流程</strong>
+          <ol><li>定好题材与目标篇幅</li><li>三步节拍写正文、一键入库</li><li>自动沉淀账本、弧光与收官</li></ol>
+          {activePlan && <small>当前选择 {activePlan.label}（预计 {activePlan.target_chapters} 章），连载途中随时可一键扩章或切入收官。</small>}
         </aside>
       </div>
     </main>
