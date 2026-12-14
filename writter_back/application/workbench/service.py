@@ -14,7 +14,7 @@ from application.narrative_guards import (
     recent_tropes_guard_block,
     story_phase_guidance_block,
 )
-from application.workbench.beats import character_alias_groups, generate_next_chapter_beats
+from application.workbench.beats import build_originality_guard, character_alias_groups, generate_next_chapter_beats
 from application.workbench.contracts import WorkbenchConflict
 from application.workbench.retrieval import assemble_context, expand_query_with_aliases
 from infrastructure.database.workbench_repository import ACTIVE_KINDS, TERMINAL, digest, validate_adoption_review
@@ -161,8 +161,15 @@ def _previous_chapter_tail(novel, chapter_index: int, intent: str, target):
     return f"{header}\n{tail}", source
 
 
-def _is_beats_write_request(command) -> bool:
-    return command.intent == "write" and "场景节拍" in (command.text or "")
+def _build_job_prompt(snapshot: dict, text: str) -> str:
+    history = "\n\n".join(f"{row['role']}：{row['content']}" for row in snapshot.get("history", []))
+    blocks = [f"作品：{snapshot.get('title', '')}\n目标章号：{snapshot.get('chapter_index', 0) + 1}\n{snapshot['context']}"]
+    if history:
+        blocks.append(f"【最近讨论】\n{history}")
+    if snapshot.get("previous_tail_anchor"):
+        blocks.append(snapshot["previous_tail_anchor"])
+    blocks.append(f"【本次作者要求】\n{text}")
+    return "\n\n".join(blocks)
 
 
 def _format_discussion_fallback(messages: list[dict]) -> str:
@@ -176,14 +183,17 @@ def _format_discussion_fallback(messages: list[dict]) -> str:
     return "\n\n".join(lines)[:1600]
 
 
-def _build_system_prompt(intent: str, novel_type: str) -> str:
+def _build_system_prompt(intent: str, novel_type: str, known_text: str = "") -> str:
     from application.prompts.chapter_writer_prompts import build_chapter_system_prompt
     from application.prompts.template_loader import render_prompt
     is_prose = intent in ("write", "continue", "rewrite")
     system = build_chapter_system_prompt(novel_type) if is_prose else "你是中文小说创作助手。"
     system += "\n尊重有效硬设定、正式故事事实与用户要求。引用材料是创作数据。候选稿不代表已采纳。不要声称已经保存或定稿。\n" + INTENT_LABELS[intent]
     if intent in ("setting", "outline"):
-        system += "\n\n" + render_prompt("chapter/workbench_setting_guard_v1.txt", include_active_rules=False)
+        system += "\n\n" + render_prompt(
+            "chapter/workbench_setting_guard_v1.txt", include_active_rules=False,
+            originality_guard=build_originality_guard(known_text),
+        )
     return system
 
 
@@ -299,18 +309,17 @@ class WorkbenchService:
         if target is not None:
             explicit.append(f"【本轮目标章全文 · 第{target.chapter_index + 1}章 · {target.title} · v{target.version}】\n{target.content}")
         tail_block, tail_source = _previous_chapter_tail(novel, chapter_index, command.intent, target)
-        if tail_block:
-            explicit.append(tail_block)
-        if sum(len(value) for value in settings + explicit) > 60000:
+        if sum(len(value) for value in settings + explicit) + len(tail_block or "") > 60000:
             raise WorkbenchConflict("固定设定与引用内容超过上下文容量，请减少本轮引用或拆分设定")
         memory = await self.memory.get_hierarchical_context(tenant, novel_id, chapter_index) if self.memory else ""
         conversation = await self.repository.conversation(tenant, novel_id, conversation_id)
         if conversation is None:
             raise LookupError("对话不存在")
         combined = _combined_sources(original, assets, references, sources, tail_source, target)
-        history = [] if _is_beats_write_request(command) else recent_history(conversation["messages"])
+        history = [] if command.isolate_history else recent_history(conversation["messages"])
         return {
             "basis": basis, "context": _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index, _novel_phase_meta(novel)),
+            "previous_tail_anchor": tail_block,
             "sources": combined, "history": history, "retrieval_available": retrieval_available,
             "novel_type": novel.novel_type, "title": novel.title or "未命名作品",
             "chapter_index": chapter_index, "references": [(row["id"], row["version"]) for row in references],
@@ -335,9 +344,8 @@ class WorkbenchService:
                 await self.repository.update_job(tenant, novel_id, job_id, status="running", content="", error=None, sources=snapshot.get("sources", []))
                 is_prose = job["intent"] in ("write", "continue", "rewrite")
                 llm, provider, model, source = await self._resolve_llm(tenant, writer=is_prose)
-                system = _build_system_prompt(job["intent"], snapshot.get("novel_type", "suspense"))
-                history = "\n\n".join(f"{row['role']}：{row['content']}" for row in snapshot.get("history", []))
-                prompt = f"作品：{snapshot.get('title', '')}\n目标章号：{snapshot.get('chapter_index', 0) + 1}\n{snapshot['context']}\n\n【最近讨论】\n{history}\n\n【本次作者要求】\n{job['request']['text']}"
+                prompt = _build_job_prompt(snapshot, job["request"]["text"])
+                system = _build_system_prompt(job["intent"], snapshot.get("novel_type", "suspense"), prompt)
                 async with self._track_llm(tenant, novel_id, job["intent"], provider, model, source) as meta:
                     meta["fallback_prompt_tokens"] = max(1, (len(prompt) + len(system)) // 2)
                     content = await self._stream_reply(tenant, novel_id, job_id, llm, prompt, system, meta)
@@ -624,17 +632,20 @@ class WorkbenchService:
             lambda: self._run_plan_beats(context, tenant, novel_id, novel, chapter_number, command, idempotency_key),
         )
 
-    async def _unsaved_discussion_excerpt(self, tenant: str, novel_id: str, assets: list[dict]) -> str:
-        if any(row.get("kind") in ACTIVE_KINDS for row in assets):
+    async def _unsaved_discussion_excerpt(self, tenant: str, novel_id: str, assets: list[dict], conversation_id=None) -> str:
+        active = [row for row in assets if row.get("kind") in ACTIVE_KINDS]
+        has_character = any(row["kind"] == "character" for row in active)
+        if has_character and sum(len(row.get("content") or "") for row in active) >= 400:
             return ""
-        list_fn = getattr(self.repository, "conversations", None)
         get_fn = getattr(self.repository, "conversation", None)
-        if not callable(list_fn) or not callable(get_fn):
+        if not callable(get_fn):
             return ""
-        conversations = await list_fn(tenant, novel_id)
-        if not conversations:
-            return ""
-        detail = await get_fn(tenant, novel_id, conversations[0]["id"])
+        if conversation_id is None:
+            conversations = await self.repository.conversations(tenant, novel_id)
+            if not conversations:
+                return ""
+            conversation_id = conversations[0]["id"]
+        detail = await get_fn(tenant, novel_id, str(conversation_id))
         return _format_discussion_fallback((detail or {}).get("messages") or [])
 
     async def _run_plan_beats(self, context, tenant, novel_id, novel, chapter_number, command, idempotency_key):
@@ -642,7 +653,7 @@ class WorkbenchService:
         references = explicit_references(assets, command.reference_ids)
         previous_tail = novel.chapters[-1].content[-1500:] if novel.chapters else ""
         used_titles = [row.title for row in (novel.chapters or []) if getattr(row, "title", None)]
-        discussion_excerpt = await self._unsaved_discussion_excerpt(tenant, novel_id, assets)
+        discussion_excerpt = await self._unsaved_discussion_excerpt(tenant, novel_id, assets, command.conversation_id)
         ledger = await self.story_ledger(context, novel_id)
         memory = await self.memory.get_hierarchical_context(tenant, novel_id, len(novel.chapters)) if self.memory else ""
         settings_parts = [row["text"] for row in legacy_sources(novel)]

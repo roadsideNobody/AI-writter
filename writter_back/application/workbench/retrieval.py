@@ -68,7 +68,12 @@ def assemble_context(settings: list[str], hits: list[dict], explicit: list[str] 
     remaining = MAX_CONTEXT
     passages = []
     for hit in hits[:8]:
-        prefix = f"【来源 {hit.get('title', hit.get('source_id', ''))} / v{hit.get('version', 1)}】\n"
+        position = ""
+        if hit.get("source_type") == "chapter":
+            position = " / 历史前文参考，非当前章尾定格"
+            if hit.get("start") is not None and hit.get("end") is not None:
+                position += f" / 片段偏移 {hit['start']}..{hit['end']}"
+        prefix = f"【来源 {hit.get('title', hit.get('source_id', ''))} / v{hit.get('version', 1)}{position}】\n"
         if remaining <= len(prefix):
             break
         passage = prefix + hit["text"][:remaining - len(prefix)]

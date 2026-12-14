@@ -185,6 +185,8 @@ async def replace_adopted_chapter(session, tenant, novel, novel_row, target, cha
     ))
     await _delete_plan_executions(session, UUID(tenant), UUID(novel), chapter.chapter_index + 1, from_chapter=False)
     update_adopted_progress(novel_row, chapters)
+    if "pending_beats" in novel_row.progress:
+        novel_row.progress = {**novel_row.progress, "pending_beats": None}
     _mark_edit_checkpoint_sync(novel_row, chapter.updated_at)
 
 

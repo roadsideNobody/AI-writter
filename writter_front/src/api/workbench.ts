@@ -9,6 +9,7 @@ import type {
   AssetMutationRequest,
   ConversationDetail,
   CreateMessageRequest,
+  NextChapterBeatsRequest,
   NextChapterBeatsResponse,
   NextChapterBeatsStatus,
   SpanPatchRequest,
@@ -114,7 +115,7 @@ export const workbenchApi = {
     data<NextChapterBeatsStatus>(apiClient.get(`${path(novelId)}/next-chapter/beats`, { signal })),
   planNextChapterBeats: (
     novelId: string,
-    payload: { guidance: string; reference_ids: string[]; selected_foreshadowing_ids?: string[]; story_phase?: StoryPhase },
+    payload: NextChapterBeatsRequest,
     idempotencyKey = createIdempotencyKey(),
   ) => data<NextChapterBeatsResponse>(apiClient.post(`${path(novelId)}/next-chapter/beats`, payload, {
     headers: { 'Idempotency-Key': idempotencyKey },

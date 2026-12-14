@@ -22,6 +22,18 @@ NEXT_CHAPTER_BEATS_SCHEMA: dict[str, Any] = {
 }
 
 
+def build_originality_guard(known_text: str) -> str:
+    names = ("陈砚", "林深", "沈砚", "陆沉", "苏晚", "顾渊", "老雷", "沈墨", "陆渊")
+    openings = ("古籍修复师", "旧书铺", "暴雨夜老宅古井", "三更别开门")
+    guidance = ["沿用作者指定的姓名与设定。新人物的生活化姓名和职业要贴合题材、地域和时代，避免古风文艺单字名扎堆。",
+                "从本作故事起点和人物处境设计独有的切入场景。"]
+    for label, terms in (("高频姓名", names), ("套壳元素", openings)):
+        unused = [term for term in terms if term not in known_text]
+        if unused:
+            guidance.append(f"避免新增以下{label}：{'、'.join(unused)}。")
+    return "".join(guidance)
+
+
 def _alias_terms(value: object) -> list[str]:
     if isinstance(value, str) and value.strip():
         return [value.strip()]
@@ -112,6 +124,9 @@ def _render_beats_prompt(
         due_foreshadowing=selected_foreshadowing_block(state_source, chapter_number, selected_foreshadowing_ids) or "暂无临期伏笔",
         trope_guard=recent_tropes_guard_block(state_source) or "（暂无近期重复桥段记录）",
         used_titles=titles_text,
+        originality_guard=build_originality_guard("\n".join((
+            title, guidance, settings_text, discussion_excerpt, titles_text, previous_tail, state_json, memory_context,
+        ))),
         discussion_excerpt=compact_text(discussion_excerpt, 1600) or "（无）",
         previous_tail=previous_tail[-1500:] if previous_tail else "（本书开篇第一章）",
     )

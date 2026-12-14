@@ -160,6 +160,17 @@ function ReplySourcesDrawer({ sources, open, onClose }: {
 
 const proseIntents = new Set<string>(['write', 'continue', 'rewrite'])
 
+function needsDiscussionFallback(assets: WorkbenchAsset[]) {
+  if (!assets.some((asset) => asset.kind === 'character')) return true
+  let length = 0
+  for (const asset of assets) {
+    if (!['world', 'character', 'outline'].includes(asset.kind)) continue
+    length += Array.from(asset.content.slice(0, 800)).length
+    if (length >= 400) return false
+  }
+  return true
+}
+
 function resolveAssetChapterId(
   asset: WorkbenchAsset,
   chapters: ChapterSummary[],
@@ -458,7 +469,7 @@ export default function ConversationWorkbench() {
 
 function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const tenantId = useAuthStore((state) => state.currentTenantId)
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
   const [overview, setOverview] = useState<WorkbenchOverview>()
   const [overviewLoading, setOverviewLoading] = useState(true)
   const [fatalError, setFatalError] = useState('')
@@ -608,7 +619,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
       return undefined
     }
   }
-  const send = async (text: string, intent: WorkbenchIntent, targetChapterId?: string) => {
+  const send = async (text: string, intent: WorkbenchIntent, targetChapterId?: string, isolateHistory = false) => {
     const convId = await ensureConversation()
     if (!convId) return false
     const chapters = overview?.chapters || []
@@ -626,6 +637,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     try {
       const job = await workbenchApi.createMessage(novelId, convId, {
         text, intent, reference_ids: selectedAssetIds,
+        ...(isolateHistory ? { isolate_history: true } : {}),
         ...(chapter ? { chapter_index: chapter.chapter_index, target_chapter_id: chapter.id } : {}),
       }, createIdempotencyKey())
       setJobs((current) => ({ ...current, [job.id]: job }))
@@ -718,6 +730,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     try {
       const value = await workbenchApi.planNextChapterBeats(novelId, {
         guidance,
+        conversation_id: activeConversationId,
         reference_ids: selectedAssetIds,
         selected_foreshadowing_ids: selectedClueIds,
         story_phase: phase,
@@ -735,7 +748,19 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     }
   }
 
+  const confirmShortReplacement = (chapter: ChapterSummary & { content?: string }, replyLen: number) => {
+    const existingLen = chapter.word_count || chapter.content?.length || 0
+    if (existingLen < 600 || replyLen >= existingLen * 0.65) return true
+    return modal.confirm({
+      title: `确认覆盖第 ${chapter.chapter_index + 1} 章？`,
+      content: `原章 ${existingLen} 字，当前回复仅 ${replyLen} 字，可能只是局部片段。建议取消并先存为修订稿，核对完整正文后再覆盖。`,
+      okText: '仍然覆盖', cancelText: '取消', okButtonProps: { danger: true },
+      focusable: { autoFocusButton: 'cancel' },
+    })
+  }
+
   const publishAsChapter = async (messageId: string, content: string, targetChapter?: ChapterSummary) => {
+    if (targetChapter && !await confirmShortReplacement(targetChapter, content.trim().length)) return
     setPublishingId(messageId)
     try {
       const targetNo = targetChapter ? targetChapter.chapter_index + 1 : nextChapterNumber
@@ -753,6 +778,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
         acceptance: 'unreviewed',
         chapter_index: nextChapterNumber - 1,
       })
+      if (targetChapter) updateBeatsPlan(undefined)
       await loadOverview()
       setCanvasAssetId(undefined)
       setActiveChapterId(receipt.chapter_id)
@@ -1078,7 +1104,10 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               draft={assetDraft}
               onDraftConsumed={() => setAssetDraft(undefined)}
               onSelectionChange={setSelectedAssetIds}
-              onChanged={() => void loadOverview()}
+              onChanged={(adoptionTarget) => {
+                if (adoptionTarget === 'existing') updateBeatsPlan(undefined)
+                void loadOverview()
+              }}
               onRepairIssue={repairIssue}
               onOpenCanvas={(asset) => {
                 setActiveChapterId(undefined)
@@ -1096,7 +1125,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
         novelId={novelId}
         nextChapterNumber={nextChapterNumber}
         referenceIds={selectedAssetIds}
-        hasSettingAssets={overview.assets.some((asset) => ['world', 'character', 'outline'].includes(asset.kind))}
+        showDiscussionHint={needsDiscussionFallback(overview.assets)}
         guidance={wizardGuidance}
         storyPhase={storyPhase}
         plan={beatsPlan && beatsPlan.chapter_number === nextChapterNumber ? beatsPlan : undefined}
@@ -1109,7 +1138,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
         onPhaseChange={(phase) => void updateStoryPhase(phase)}
         onPlanChange={updateBeatsPlan}
         onRequestBeats={requestNextChapterBeats}
-        onGenerate={(compiledPrompt) => send(compiledPrompt, 'write')}
+        onGenerate={(compiledPrompt) => send(compiledPrompt, 'write', undefined, true)}
       />
       <UsageDashboardDrawer
         novelId={novelId}

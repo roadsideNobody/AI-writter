@@ -51,6 +51,15 @@ function overview() {
   }
 }
 
+function cachePendingBeats() {
+  const key = 'inkroom.beats.novel-1.2'
+  window.sessionStorage.setItem(key, JSON.stringify({
+    chapter_number: 2, story_phase: 'expanding', title: '过期节拍', chapter_goal: '追查失物',
+    beats: [], due_foreshadowing: [], exit_hook: '列车到站。',
+  }))
+  return key
+}
+
 function mount() {
   const router = createMemoryRouter([{ path: '/novels/:novelId', element: <ConversationWorkbench /> }], {
     initialEntries: ['/novels/novel-1'],
@@ -62,6 +71,7 @@ function mount() {
 const browserGetComputedStyle = window.getComputedStyle.bind(window)
 beforeEach(() => {
   window.sessionStorage.clear()
+  api.storyLedger.mockResolvedValue({ foreshadowing: [], characters: [] })
   api.beatsStatus.mockResolvedValue({ chapter_number: 2, running: false, started_at: null, plan: null })
   vi.spyOn(window, 'getComputedStyle').mockImplementation((element) => browserGetComputedStyle(element))
 })
@@ -142,6 +152,43 @@ describe('conversation workbench', () => {
       expected_version: 2,
       acceptance: 'reviewed',
       chapter_index: 1,
+    }))
+  })
+
+  it.each([
+    { target_chapter_id: 'chapter-1' },
+    { chapter_index: 0 },
+    { target_chapter_id: 'deleted', adoption: { chapter_id: 'chapter-1' } },
+  ])('defaults adoption to the matching official chapter for %j', async (provenance) => {
+    api.overview.mockResolvedValue({ ...overview(), assets: [{ ...chapterAsset, provenance }] })
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.adoptAsset.mockResolvedValue({ chapter_id: 'chapter-1', chapter_index: 0 })
+    const key = cachePendingBeats()
+    mount()
+
+    fireEvent.click(await screen.findByRole('button', { name: '采用为章节' }))
+    expect(screen.getByRole('radio', { name: '替换现有章节' })).toBeChecked()
+    expect(screen.getByRole('dialog')).toHaveTextContent('检测到该草稿对应第 1 章')
+    expect(screen.getByRole('dialog')).toHaveTextContent('第 1 章 · 第一章')
+    fireEvent.click(screen.getByRole('button', { name: '确认采用' }))
+    await waitFor(() => expect(api.adoptAsset).toHaveBeenCalledWith('novel-1', 'asset-1', {
+      expected_version: 2, acceptance: 'reviewed', target_chapter_id: 'chapter-1', expected_chapter_version: 3,
+    }))
+    await waitFor(() => expect(window.sessionStorage.getItem(key)).toBeNull())
+  })
+
+  it('allows switching an inferred replacement to append without losing the next chapter number', async () => {
+    api.overview.mockResolvedValue({ ...overview(), assets: [{ ...chapterAsset, adopted_chapter_id: 'chapter-1' }] })
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.adoptAsset.mockResolvedValue({ chapter_id: 'chapter-2', chapter_index: 1 })
+    mount()
+    fireEvent.click(await screen.findByRole('button', { name: '采用为章节' }))
+    expect(screen.getByRole('radio', { name: '替换现有章节' })).toBeChecked()
+    fireEvent.click(screen.getByRole('radio', { name: '追加为新章节' }))
+    expect(await screen.findByRole('spinbutton', { name: '章节序号' })).toHaveDisplayValue('2')
+    fireEvent.click(screen.getByRole('button', { name: '确认采用' }))
+    await waitFor(() => expect(api.adoptAsset).toHaveBeenCalledWith('novel-1', 'asset-1', {
+      expected_version: 2, acceptance: 'reviewed', chapter_index: 1,
     }))
   })
 
@@ -310,6 +357,15 @@ describe('conversation workbench', () => {
     expect(screen.getByText(/雨衣人真实姓名/)).toBeInTheDocument()
   })
 
+  it('explains the discussion fallback when only a story summary is saved', async () => {
+    const summary = { ...chapterAsset, kind: 'world', title: '故事起点', content: '一座旧车站' }
+    api.overview.mockResolvedValue({ ...overview(), assets: [summary], chapters: [] })
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    mount()
+    fireEvent.click(await screen.findByRole('button', { name: /写下一章/ }))
+    expect(await screen.findByText(/自动参考《故事起点》与.*讨论/)).toBeInTheDocument()
+  })
+
   it('runs the 3-step next-chapter beats wizard and sends compiled write prompt', async () => {
     api.overview.mockResolvedValue(overview())
     api.conversation.mockResolvedValue({ conversation, messages: [] })
@@ -332,13 +388,14 @@ describe('conversation workbench', () => {
     await userEvent.type(screen.getByRole('textbox', { name: '本章核心想法' }), '雨衣人进门对峙')
     fireEvent.click(screen.getByRole('button', { name: /生成第 2 章场景节拍卡/ }))
     expect(await screen.findByDisplayValue('推门进来的雨衣人')).toBeInTheDocument()
+    expect(api.planNextChapterBeats).toHaveBeenCalledWith('novel-1', expect.objectContaining({ conversation_id: conversation.id }))
     expect(screen.getByText(/便签缺页/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /确认节拍并生成正文/ }))
 
     await waitFor(() => expect(api.createMessage).toHaveBeenCalledWith(
       'novel-1', conversation.id,
       expect.objectContaining({
-        intent: 'write',
+        intent: 'write', isolate_history: true,
         text: expect.stringContaining('推门进来的雨衣人'),
       }),
       expect.any(String),
@@ -582,13 +639,15 @@ describe('conversation workbench', () => {
     ))
   })
 
-  it('binds rewrite replies to the original chapter and overwrites it instead of appending chapter 2', async () => {
-    api.overview.mockResolvedValue(overview())
+  function mountRewrite(wordCount: number, content: string) {
+    const current = overview()
+    current.chapters[0].word_count = wordCount
+    api.overview.mockResolvedValue(current)
     api.conversation.mockResolvedValue({
       conversation,
       messages: [{
         id: 'message-rewrite', conversation_id: conversation.id, role: 'assistant',
-        content: '# 第一章 糨糊还没干\n\n子时刚过，门外传来三声轻敲。',
+        content,
         status: 'completed', intent: 'rewrite', sources: [], job_id: 'job-rewrite',
         chapter_index: 0, target_chapter_id: 'chapter-1', created_at: '2026-12-14T08:38:00Z',
       }],
@@ -596,16 +655,37 @@ describe('conversation workbench', () => {
     api.job.mockResolvedValue({
       ...completedJob, id: 'job-rewrite', message_id: 'message-rewrite', intent: 'rewrite',
       chapter_index: 0, target_chapter_id: 'chapter-1',
-      content: '# 第一章 糨糊还没干\n\n子时刚过，门外传来三声轻敲。',
+      content,
     })
     api.createAsset.mockResolvedValue({
       ...chapterAsset, id: 'asset-rev1', version: 1, title: '第一章 糨糊还没干',
-      content: '# 第一章 糨糊还没干\n\n子时刚过，门外传来三声轻敲。',
+      content,
     })
     api.adoptAsset.mockResolvedValue({ asset_id: 'asset-rev1', chapter_id: 'chapter-1', chapter_index: 0, chapter_version: 3 })
 
     mount()
+  }
 
+  it('requires explicit confirmation before a short reply overwrites a long chapter', async () => {
+    const key = cachePendingBeats()
+    mountRewrite(2000, `  ${'字'.repeat(200)}  `)
+    const publish = await screen.findByRole('button', { name: /覆盖更新第 1 章/ })
+    fireEvent.click(publish)
+    expect(await screen.findByText(/2000 字.*200 字.*局部片段/)).toBeInTheDocument()
+    expect(api.createAsset).not.toHaveBeenCalled()
+    expect(api.adoptAsset).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: /取\s*消/ }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '仍然覆盖' })).not.toBeInTheDocument())
+    expect(api.adoptAsset).not.toHaveBeenCalled()
+    expect(window.sessionStorage.getItem(key)).not.toBeNull()
+    fireEvent.click(publish)
+    fireEvent.click(await screen.findByRole('button', { name: '仍然覆盖' }))
+    await waitFor(() => expect(api.adoptAsset).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(window.sessionStorage.getItem(key)).toBeNull())
+  })
+
+  it('binds rewrite replies to the original chapter and overwrites it in one click at 65%', async () => {
+    mountRewrite(1200, '字'.repeat(780))
     expect(await screen.findByRole('button', { name: /覆盖更新第 1 章/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /存为第 1 章修订稿/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /直接加入第 2 章/ })).not.toBeInTheDocument()

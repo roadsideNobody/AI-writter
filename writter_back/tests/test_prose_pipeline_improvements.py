@@ -488,7 +488,6 @@ async def test_workbench_continuity_tail_anti_cliche_and_unsaved_discussion() ->
     from application.workbench.service import (
         _build_system_prompt,
         _format_discussion_fallback,
-        _is_beats_write_request,
         _previous_chapter_tail,
     )
 
@@ -501,8 +500,6 @@ async def test_workbench_continuity_tail_anti_cliche_and_unsaved_discussion() ->
     assert tail_block is not None and "手机掉在了地上" in tail_block and "硬衔接锚点" in tail_block
     assert tail_src is not None and tail_src["source_type"] == "chapter"
     assert _previous_chapter_tail(novel, 0, "write", None) == (None, None)
-    assert _is_beats_write_request(SimpleNamespace(intent="write", text="按已确认的场景节拍生成")) is True
-    assert _is_beats_write_request(SimpleNamespace(intent="discuss", text="场景节拍")) is False
     assert "原创命名与反套壳约束" in _build_system_prompt("setting", "fantasy")
 
     excerpt = _format_discussion_fallback([
@@ -528,5 +525,103 @@ async def test_workbench_continuity_tail_anti_cliche_and_unsaved_discussion() ->
         previous_tail=ch1.content, used_titles=["三更别开门"], discussion_excerpt=excerpt,
     )
     assert captured["temperature"] == 0.65
-    assert "三更别开门" in captured["prompt"] and "挤地铁社畜" in captured["prompt"]
+    assert captured["prompt"].count("三更别开门") == 1 and "挤地铁社畜" in captured["prompt"]
     assert "手机掉在了地上" in captured["prompt"] and "严禁时间倒流" in captured["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_workbench_sparse_settings_use_active_discussion_before_latest() -> None:
+    from uuid import uuid4
+    from application.workbench.contracts import NextChapterBeatsInput
+
+    service, novel, _, _, release = _make_slow_beats_workbench()
+    active, latest = str(uuid4()), str(uuid4())
+    discussions = {active: "主角在修钟表", latest: "另一条故事线"}
+    service.repository.conversations = AsyncMock(return_value=[{"id": latest}, {"id": active}])
+    service.repository.conversation = AsyncMock(side_effect=lambda t, n, cid: {"messages": [
+        {"role": "user", "status": "completed", "intent": "discuss", "content": discussions[cid]},
+    ]})
+    assets = [{"kind": "world", "content": "起点" * 20, "title": "简介"}]
+    excerpt = service._unsaved_discussion_excerpt
+    assert "主角在修钟表" in await excerpt("tenant", str(novel.id), assets, active)
+    assert "另一条故事线" in await excerpt("tenant", str(novel.id), assets)
+    assert await excerpt("tenant", str(novel.id), [{"kind": "world", "content": "甲" * 400}])
+    assert await excerpt("tenant", str(novel.id), assets + [{"kind": "character", "content": "乙" * 359}])
+    assert not await excerpt("tenant", str(novel.id), assets + [{"kind": "character", "content": "乙" * 360}])
+
+    from types import SimpleNamespace
+    release.set()
+    service.repository.assets = AsyncMock(return_value=assets)
+    command = NextChapterBeatsInput(conversation_id=active)
+    await service.plan_next_chapter_beats(SimpleNamespace(tenant_id="tenant"), str(novel.id), command)
+    service.repository.conversation.assert_awaited_with("tenant", str(novel.id), active)
+
+
+def test_workbench_originality_guard_respects_author_choices() -> None:
+    from application.workbench.beats import build_originality_guard
+    from application.workbench.service import _build_system_prompt
+
+    known = "主角陈砚，书名《三更别开门》"
+    default = build_originality_guard("")
+    assert "陈砚" in default and "三更别开门" in default
+    for guard in (build_originality_guard(known), _build_system_prompt("setting", "fantasy", known),
+                  _build_system_prompt("outline", "fantasy", known)):
+        assert "陈砚" not in guard and "三更别开门" not in guard
+        assert "沈墨" in guard and "旧书铺" in guard
+        assert "地域" in guard and "职业" in guard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("isolate", "text"), [(True, "请继续写正文"), (False, "按场景节拍生成")])
+async def test_workbench_job_places_tail_last_and_isolates_history_only_on_request(isolate, text) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from application.workbench.contracts import MessageInput
+
+    service, novel, *_ = _make_slow_beats_workbench()
+    ctx = SimpleNamespace(tenant_id=uuid4())
+    chapter = SimpleNamespace(id=uuid4(), chapter_index=0, title="开场", version=2, content="远处" * 800 + "钟声停了。")
+    novel.chapters = [chapter]
+    repo = service.repository
+    repo.basis = AsyncMock(return_value="basis")
+    repo.search = AsyncMock(return_value=[{"source_type": "chapter", "title": "开场", "text": "中段回忆", "start": 20, "end": 24}])
+    repo.conversation = AsyncMock(return_value={"messages": [
+        {"status": "completed", "role": "user", "content": "旧对白"},
+    ]})
+    command = MessageInput(intent="write", text=text, isolate_history=isolate)
+    snapshot = await service.snapshot(ctx, str(novel.id), str(uuid4()), command)
+    anchor = snapshot["previous_tail_anchor"]
+    assert anchor.endswith(chapter.content[-1500:]) and "钟声停了" not in snapshot["context"]
+    assert any(row["text"] == chapter.content[-1500:] for row in snapshot["sources"])
+    assert "片段偏移 20..24" in snapshot["context"]
+    repo.job = AsyncMock(return_value={"intent": "write", "snapshot": snapshot, "request": {"text": text}})
+    repo.update_job = AsyncMock()
+    service.orchestrator.exclusive_operation = lambda *args: nullcontext()
+    service._stream_reply = AsyncMock(return_value="第二章")
+    await service.run_job(ctx, str(novel.id), str(uuid4()))
+    prompt = service._stream_reply.await_args.args[4]
+    assert prompt.endswith(f"{anchor}\n\n【本次作者要求】\n{text}")
+    assert prompt.index("中段回忆") < prompt.index(anchor) and prompt.count("钟声停了") == 1
+    assert ("旧对白" in prompt) is not isolate
+
+
+@pytest.mark.asyncio
+async def test_workbench_replacement_clears_pending_beats_and_preserves_progress(monkeypatch) -> None:
+    from datetime import datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from uuid import uuid4
+    from infrastructure.database import repository
+    from infrastructure.database.workbench_repository import replace_adopted_chapter
+
+    monkeypatch.setattr(repository, "_update_chapter_row", AsyncMock(return_value=True))
+    monkeypatch.setattr(repository, "_replace_edited_memories", AsyncMock())
+    monkeypatch.setattr(repository, "_delete_plan_executions", AsyncMock())
+    novel = SimpleNamespace(progress={"pending_beats": {"chapter_number": 2}, "total_chapters": 8})
+    target = SimpleNamespace(version=1, content="原章", chapter_index=0)
+    chapter = SimpleNamespace(chapter_index=0, updated_at=datetime.now(), status="revised", reflection_issues=[])
+    prepared = {"memory_content": "正文", "memory_metadata": {}, "summary": "摘要", "story_state": "{}"}
+    await replace_adopted_chapter(Mock(), str(uuid4()), str(uuid4()), novel, target, chapter, [target], prepared)
+    assert novel.progress["pending_beats"] is None
+    assert novel.progress["total_chapters"] == 8 and novel.progress["current_chapter"] == 1

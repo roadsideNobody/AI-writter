@@ -118,6 +118,7 @@ export interface ConversationDetail {
 
 export interface CreateMessageRequest {
   text: string
+  isolate_history?: boolean
   intent: WorkbenchIntent
   reference_ids: string[]
   chapter_index?: number
@@ -229,6 +230,14 @@ export interface ChapterBeatCard {
   protagonist_action: string
   dialogue_focus: string
   outcome: string
+}
+
+export interface NextChapterBeatsRequest {
+  guidance: string
+  conversation_id?: string
+  reference_ids: string[]
+  selected_foreshadowing_ids?: string[]
+  story_phase?: StoryPhase
 }
 
 export interface NextChapterBeatsResponse {

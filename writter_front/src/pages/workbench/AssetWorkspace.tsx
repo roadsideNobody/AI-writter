@@ -153,22 +153,39 @@ function AssetEditor({ novelId, draft, editing, onClose, onSaved }: {
   </Modal>
 }
 
+function inferDefaultAdoptionTarget(asset: WorkbenchAsset | undefined, chapters: ChapterSummary[]) {
+  if (!asset) return
+  const provenance = asset.provenance
+  const adoption = provenance?.adoption as { chapter_id?: string } | undefined
+  for (const id of [asset.adopted_chapter_id, provenance?.target_chapter_id, adoption?.chapter_id]) {
+    const matched = chapters.find((chapter) => chapter.id === id)
+    if (matched) return matched
+  }
+  return chapters.find((chapter) => chapter.chapter_index === provenance?.chapter_index)
+}
+
 function AdoptionDialog({ novelId, asset, chapters, onClose, onAdopted, onActivityChange }: {
   novelId: string
   asset?: WorkbenchAsset
   chapters: ChapterSummary[]
   onClose: () => void
-  onAdopted: () => void
+  onAdopted: (target: AdoptionFormValues['target']) => void
   onActivityChange?: (activity?: string) => void
 }) {
   const { message } = App.useApp()
   const [form] = Form.useForm<AdoptionFormValues>()
-  const target = Form.useWatch('target', form) || 'append'
+  const matched = inferDefaultAdoptionTarget(asset, chapters)
+  const defaultTarget = matched ? 'existing' : 'append'
+  const target = Form.useWatch('target', form) ?? defaultTarget
   const [saving, setSaving] = useState(false)
   const submit = async () => {
     if (!asset) return
     const values = await form.validateFields()
     const selected = chapters.find((chapter) => chapter.id === values.target_chapter_id)
+    if (values.target === 'existing' && !selected) {
+      message.warning('目标章节已不存在，请重新选择')
+      return
+    }
     setSaving(true)
     onActivityChange?.(`正在将《${asset.title}》采纳为正式章节并更新故事记忆…`)
     try {
@@ -181,7 +198,7 @@ function AdoptionDialog({ novelId, asset, chapters, onClose, onAdopted, onActivi
         } : { chapter_index: Math.max(0, (values.chapter_number ?? chapters.length + 1) - 1) }),
       })
       message.success('章节草稿已采用')
-      onAdopted()
+      onAdopted(values.target)
       onClose()
     } catch (error) {
       message.error(workbenchErrorMessage(error))
@@ -202,9 +219,12 @@ function AdoptionDialog({ novelId, asset, chapters, onClose, onAdopted, onActivi
     cancelButtonProps={{ disabled: saving }}
     destroyOnHidden
   >
-    <Alert type="warning" showIcon title="采用后将写入正式章节，并更新作品进度与记忆。" />
-    <Form form={form} layout="vertical" initialValues={{
-      acceptance: defaultAcceptance(asset), target: 'append', chapter_number: chapters.length + 1,
+    <Alert type="warning" showIcon title={matched
+      ? `检测到该草稿对应第 ${matched.chapter_index + 1} 章，默认覆盖更新原章，也可手动切为追加。`
+      : '采用后将写入正式章节，并更新作品进度与记忆。'} />
+    <Form form={form} layout="vertical" clearOnDestroy initialValues={{
+      acceptance: defaultAcceptance(asset), target: defaultTarget,
+      target_chapter_id: matched?.id, chapter_number: chapters.length + 1,
     }}>
       <Form.Item name="acceptance" label="审阅结论" rules={[{ required: true }]}>
         <Select options={[
@@ -297,7 +317,7 @@ export function AssetWorkspace({
   draft?: AssetDraft
   onDraftConsumed: () => void
   onSelectionChange: (ids: string[]) => void
-  onChanged: () => void
+  onChanged: (adoptionTarget?: AdoptionFormValues['target']) => void
   onRepairIssue?: (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => void
   onOpenCanvas?: (asset: WorkbenchAsset) => void
   onCarryToNextChapter?: (guidance: string) => void
@@ -473,7 +493,7 @@ export function AssetWorkspace({
       </>}
     </aside>
     <AssetEditor novelId={novelId} draft={editorDraft || draft} editing={editing}
-      onClose={() => { setEditorDraft(undefined); setEditing(undefined); if (draft) onDraftConsumed() }} onSaved={onChanged} />
+      onClose={() => { setEditorDraft(undefined); setEditing(undefined); if (draft) onDraftConsumed() }} onSaved={() => onChanged()} />
     <Drawer title="资产版本历史与分支对比" open={historyOpen} onClose={() => { setHistoryOpen(false); setCompareVersion(undefined) }} size="large">
       {compareVersion && historyAsset && <section className="span-diff-box" aria-label="版本对比" style={{ marginBottom: 14 }}>
         <div className="span-diff-old"><strong>历史版本 v{compareVersion.version}（{compareVersion.title}）</strong><p>{compareVersion.content}</p></div>
@@ -501,7 +521,7 @@ export function AssetWorkspace({
     </Modal>
     <AdoptionDialog novelId={novelId} asset={adopting} chapters={chapters} onClose={() => setAdopting(undefined)} onAdopted={onChanged} onActivityChange={onActivityChange} />
     <ReviewDrawer asset={reviewDetails} onClose={() => setReviewDetails(undefined)} onRepairIssue={onRepairIssue} />
-    <DraftCanvasDrawer novelId={novelId} asset={polishing} onClose={() => setPolishing(undefined)} onSaved={onChanged} />
+    <DraftCanvasDrawer novelId={novelId} asset={polishing} onClose={() => setPolishing(undefined)} onSaved={() => onChanged()} />
     <SourceDrawer sources={sources} available={searchAvailable} open={sourceOpen} onClose={() => setSourceOpen(false)} />
   </>
 }

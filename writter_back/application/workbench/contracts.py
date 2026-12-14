@@ -36,6 +36,7 @@ class AssetEdit(AssetInput):
 class MessageInput(Contract):
     text: str = Field(min_length=1, max_length=20000)
     intent: Intent = "discuss"
+    isolate_history: bool = False
     reference_ids: list[UUID] = Field(default_factory=list, max_length=20)
     chapter_index: int | None = Field(default=None, ge=0, le=199)
     target_chapter_id: UUID | None = None
@@ -71,6 +72,7 @@ class SpanPatchInput(Contract):
 
 
 class NextChapterBeatsInput(Contract):
+    conversation_id: UUID | None = None
     guidance: str = Field(default="", max_length=2000)
     reference_ids: list[UUID] = Field(default_factory=list, max_length=20)
     selected_foreshadowing_ids: list[str] = Field(default_factory=list, max_length=6)
