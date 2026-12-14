@@ -43,6 +43,7 @@ export function ChapterWizardDrawer({
   novelId,
   nextChapterNumber,
   referenceIds,
+  hasSettingAssets = true,
   guidance,
   storyPhase = 'expanding',
   plan,
@@ -60,6 +61,7 @@ export function ChapterWizardDrawer({
   novelId: string
   nextChapterNumber: number
   referenceIds: string[]
+  hasSettingAssets?: boolean
   guidance: string
   storyPhase?: StoryPhase
   plan?: NextChapterBeatsResponse
@@ -156,6 +158,8 @@ export function ChapterWizardDrawer({
         title="收网期：禁止新开无关副本，允许基于已有伏笔制造终局反转，集中回收已选主线伏笔。" />}
       {storyPhase === 'finale' && <Alert type="warning" showIcon style={{ marginBottom: 10 }}
         title="大结局终章：自动关闭强行断章悬崖，要求核心执念落地与人物余韵收官。" />}
+      {!hasSettingAssets && nextChapterNumber === 1 && <Alert type="info" showIcon style={{ marginBottom: 10 }}
+        title="暂未保存人物/世界观设定卡：将自动参考《故事起点》与近期讨论；把满意设定保存到右侧可让全书长期生效。" />}
 
       {openClues.length > 0 && (
         <div className="wizard-clues-box" aria-label="本章计划回收伏笔">

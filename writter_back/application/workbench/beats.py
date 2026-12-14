@@ -87,6 +87,8 @@ def _render_beats_prompt(
     total_chapters: int,
     ending_contract: Any,
     selected_foreshadowing_ids: list[str] | None,
+    used_titles: list[str] | None = None,
+    discussion_excerpt: str = "",
 ) -> str:
     has_ledger = bool(
         story_ledger.get("characters")
@@ -95,6 +97,7 @@ def _render_beats_prompt(
     )
     state_json = json.dumps(story_ledger, ensure_ascii=False)
     state_source = state_json if has_ledger else memory_context
+    titles_text = "、".join(t.strip() for t in (used_titles or []) if str(t).strip()) or "（暂无）"
     return render_prompt(
         "chapter/workbench_beats_v1.txt",
         include_active_rules=False,
@@ -108,7 +111,9 @@ def _render_beats_prompt(
         character_arc_guidance=character_arc_guidance_block(state_source, chapter_number) or "（首章或暂无弧光停滞记录）",
         due_foreshadowing=selected_foreshadowing_block(state_source, chapter_number, selected_foreshadowing_ids) or "暂无临期伏笔",
         trope_guard=recent_tropes_guard_block(state_source) or "（暂无近期重复桥段记录）",
-        previous_tail=previous_tail[-800:] if previous_tail else "（本书开篇第一章）",
+        used_titles=titles_text,
+        discussion_excerpt=compact_text(discussion_excerpt, 1600) or "（无）",
+        previous_tail=previous_tail[-1500:] if previous_tail else "（本书开篇第一章）",
     )
 
 
@@ -127,6 +132,8 @@ async def generate_next_chapter_beats(
     total_chapters: int = 0,
     ending_contract: Any = None,
     selected_foreshadowing_ids: list[str] | None = None,
+    used_titles: list[str] | None = None,
+    discussion_excerpt: str = "",
 ) -> dict[str, Any]:
     """Generate 3-4 editable scene beat cards with arc, trope, and phase guards."""
     prompt = _render_beats_prompt(
@@ -134,8 +141,9 @@ async def generate_next_chapter_beats(
         settings_text=settings_text, story_ledger=story_ledger, memory_context=memory_context,
         previous_tail=previous_tail, story_phase=story_phase, total_chapters=total_chapters,
         ending_contract=ending_contract, selected_foreshadowing_ids=selected_foreshadowing_ids,
+        used_titles=used_titles, discussion_excerpt=discussion_excerpt,
     )
-    raw = await llm.structured_generate(prompt=prompt, schema=NEXT_CHAPTER_BEATS_SCHEMA, temperature=0.4, max_attempts=2)
+    raw = await llm.structured_generate(prompt=prompt, schema=NEXT_CHAPTER_BEATS_SCHEMA, temperature=0.65, max_attempts=2)
     beats = _normalize_beats(raw.get("beats"))
     if not beats:
         raise RuntimeError("未能生成有效场景节拍，请重试")

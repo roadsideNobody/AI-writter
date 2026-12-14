@@ -221,6 +221,8 @@ class WorkbenchRepository:
                 if job:
                     value["retrieval_available"] = job.snapshot.get("retrieval_available", True)
                     value["previous_attempts"] = job.snapshot.get("previous_attempts", [])
+                    value["chapter_index"] = job.chapter_index
+                    value["target_chapter_id"] = str(job.target_chapter_id) if job.target_chapter_id else None
                 result.append(value)
             return {"conversation": payload(row), "messages": result}
 

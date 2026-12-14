@@ -160,6 +160,45 @@ function ReplySourcesDrawer({ sources, open, onClose }: {
 
 const proseIntents = new Set<string>(['write', 'continue', 'rewrite'])
 
+function resolveAssetChapterId(
+  asset: WorkbenchAsset,
+  chapters: ChapterSummary[],
+  activeChapterId?: string,
+): string | undefined {
+  if (asset.adopted_chapter_id && chapters.some((c) => c.id === asset.adopted_chapter_id)) {
+    return asset.adopted_chapter_id
+  }
+  const prov = asset.provenance || {}
+  const adoptedId = (prov.adoption as { chapter_id?: string } | undefined)?.chapter_id
+  if (adoptedId && chapters.some((c) => c.id === adoptedId)) return adoptedId
+  if (typeof prov.target_chapter_id === 'string' && chapters.some((c) => c.id === prov.target_chapter_id)) {
+    return prov.target_chapter_id
+  }
+  if (typeof prov.chapter_index === 'number') {
+    const byIdx = chapters.find((c) => c.chapter_index === prov.chapter_index)
+    if (byIdx) return byIdx.id
+  }
+  const byTitle = chapters.find((c) => c.title.trim() === asset.title.trim())
+  if (byTitle) return byTitle.id
+  return asset.kind === 'chapter' && activeChapterId && chapters.some((c) => c.id === activeChapterId)
+    ? activeChapterId
+    : undefined
+}
+
+function resolveMessageTargetChapter(
+  message: WorkbenchMessage,
+  job: WorkbenchJob | undefined,
+  chapters: ChapterSummary[],
+): ChapterSummary | undefined {
+  const targetId = job?.target_chapter_id ?? message.target_chapter_id
+  if (targetId) return chapters.find((c) => c.id === targetId)
+  if (message.intent === 'rewrite') {
+    const idx = job?.chapter_index ?? message.chapter_index
+    if (typeof idx === 'number') return chapters.find((c) => c.chapter_index === idx)
+  }
+  return undefined
+}
+
 interface ComposerPreset {
   id: number
   intent: WorkbenchIntent
@@ -167,13 +206,14 @@ interface ComposerPreset {
   targetChapterId?: string
 }
 
-function MessageCard({ message, job, nextChapterNumber, publishingId, onSave, onPublishChapter, onQuote }: {
+function MessageCard({ message, job, chapters, nextChapterNumber, publishingId, onSave, onPublishChapter, onQuote }: {
   message: WorkbenchMessage
   job?: WorkbenchJob
+  chapters: ChapterSummary[]
   nextChapterNumber: number
   publishingId?: string
   onSave: (draft: AssetDraft) => void
-  onPublishChapter: (messageId: string, content: string) => Promise<void>
+  onPublishChapter: (messageId: string, content: string, targetChapter?: ChapterSummary) => Promise<void>
   onQuote: (quote: string) => void
 }) {
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -184,6 +224,8 @@ function MessageCard({ message, job, nextChapterNumber, publishingId, onSave, on
   const sources = job?.sources?.length ? job.sources : message.sources || []
   const previousAttempts = (job?.previous_attempts || message.previous_attempts || []).filter((attempt) => attempt.content.trim())
   const isProse = Boolean(content && message.intent && proseIntents.has(message.intent))
+  const targetChapter = resolveMessageTargetChapter(message, job, chapters)
+  const targetNo = targetChapter ? targetChapter.chapter_index + 1 : nextChapterNumber
   const rememberSelection = () => {
     const selection = window.getSelection()
     if (!selection || selection.isCollapsed || !bodyRef.current?.contains(selection.anchorNode)) return setSelected('')
@@ -192,6 +234,7 @@ function MessageCard({ message, job, nextChapterNumber, publishingId, onSave, on
   return <article className={`conversation-message ${assistant ? 'assistant' : 'user'}`}>
     <header><strong>{assistant ? 'AI 写作助手' : '我'}</strong>
       {message.intent && <Tag>{intentOptions.find((item) => item.value === message.intent)?.label || message.intent}</Tag>}
+      {targetChapter && <Tag color="volcano">第 {targetNo} 章</Tag>}
       {job && !terminalStatuses.has(job.status) && <Tag color="processing">{job.status}</Tag>}
     </header>
     <div className="message-markdown" ref={bodyRef} onMouseUp={rememberSelection}>
@@ -218,13 +261,14 @@ function MessageCard({ message, job, nextChapterNumber, publishingId, onSave, on
         onClick={() => setSourcesOpen(true)}>查看来源 ({sources.length})</Button>}
       {isProse && <Button type="primary" size="small" icon={<CheckCircleOutlined />}
         loading={publishingId === message.id}
-        onClick={() => void onPublishChapter(message.id, content)}>
-        直接加入第 {nextChapterNumber} 章
+        onClick={() => void onPublishChapter(message.id, content, targetChapter)}>
+        {targetChapter ? `覆盖更新第 ${targetNo} 章` : `直接加入第 ${nextChapterNumber} 章`}
       </Button>}
       {isProse && <Button type="link" size="small" icon={<SaveOutlined />}
         onClick={() => onSave({
-          content, sourceMessageId: message.id, title: `第 ${nextChapterNumber} 章草稿`, kind: 'chapter',
-        })}>存为第 {nextChapterNumber} 章草稿</Button>}
+          content, sourceMessageId: message.id,
+          title: targetChapter ? `第 ${targetNo} 章修订稿` : `第 ${nextChapterNumber} 章草稿`, kind: 'chapter',
+        })}>{targetChapter ? `存为第 ${targetNo} 章修订稿` : `存为第 ${nextChapterNumber} 章草稿`}</Button>}
       {content && <Button type="text" size="small" icon={<SaveOutlined />} onClick={() => onSave({
         content, sourceMessageId: message.id, title: '对话摘录',
       })}>保存全文</Button>}
@@ -567,7 +611,13 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const send = async (text: string, intent: WorkbenchIntent, targetChapterId?: string) => {
     const convId = await ensureConversation()
     if (!convId) return false
-    const chapter = overview?.chapters.find((item) => item.id === targetChapterId)
+    const chapters = overview?.chapters || []
+    let resolvedTargetId = targetChapterId
+    if (!resolvedTargetId && intent === 'rewrite') {
+      const refChapter = (overview?.assets || []).find((item) => selectedAssetIds.includes(item.id) && item.kind === 'chapter')
+      if (refChapter) resolvedTargetId = resolveAssetChapterId(refChapter, chapters, activeChapterId)
+    }
+    const chapter = chapters.find((item) => item.id === resolvedTargetId)
     const temp: WorkbenchMessage = {
       id: `local-${createIdempotencyKey()}`, conversation_id: convId, role: 'user', content: text,
       status: 'persisting', intent, sources: [], job_id: null, created_at: new Date().toISOString(),
@@ -685,14 +735,20 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     }
   }
 
-  const publishAsChapter = async (messageId: string, content: string) => {
+  const publishAsChapter = async (messageId: string, content: string, targetChapter?: ChapterSummary) => {
     setPublishingId(messageId)
     try {
-      const title = inferChapterTitle(content, nextChapterNumber)
+      const targetNo = targetChapter ? targetChapter.chapter_index + 1 : nextChapterNumber
+      const title = inferChapterTitle(content, targetNo)
       const created = await workbenchApi.createAsset(novelId, {
         title, kind: 'chapter', content, source_message_id: messageId,
       })
-      const receipt = await workbenchApi.adoptAsset(novelId, created.id, {
+      const receipt = await workbenchApi.adoptAsset(novelId, created.id, targetChapter ? {
+        expected_version: created.version,
+        acceptance: 'unreviewed',
+        target_chapter_id: targetChapter.id,
+        expected_chapter_version: targetChapter.version,
+      } : {
         expected_version: created.version,
         acceptance: 'unreviewed',
         chapter_index: nextChapterNumber - 1,
@@ -700,7 +756,9 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
       await loadOverview()
       setCanvasAssetId(undefined)
       setActiveChapterId(receipt.chapter_id)
-      message.success(`已直接加入本书第 ${receipt.chapter_index + 1} 章，并已更新故事记忆`)
+      message.success(targetChapter
+        ? `已覆盖更新本书第 ${receipt.chapter_index + 1} 章，并已刷新故事记忆`
+        : `已直接加入本书第 ${receipt.chapter_index + 1} 章，并已更新故事记忆`)
     } catch (error) {
       message.error(workbenchErrorMessage(error))
     } finally {
@@ -710,15 +768,18 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
 
   const repairIssue = (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => {
     setSelectedAssetIds((current) => current.includes(asset.id) ? current : [...current, asset.id])
+    const targetChapterId = resolveAssetChapterId(asset, overview?.chapters || [], activeChapterId)
     const lines = [
       `请仅针对以下审阅问题定向修改《${asset.title}》，保留其余段落和已确认硬事实不变：`,
       `问题：${issue.description || '局部质量问题'}`,
       ...(issue.evidence ? [`原文片段：${issue.evidence}`] : []),
       ...(issue.suggestion ? [`修改建议：${issue.suggestion}`] : []),
     ]
-    setComposerPreset({ id: Date.now(), intent: 'rewrite', text: lines.join('\n') })
+    setComposerPreset({ id: Date.now(), intent: 'rewrite', text: lines.join('\n'), targetChapterId })
     setMobilePane('chat')
-    message.info('已带入审阅问题并附带对应草稿，点击发送即可修复')
+    message.info(targetChapterId
+      ? '已锁定对应正式章节并带入审阅问题，修复后可直接覆盖更新原章'
+      : '已带入审阅问题并附带对应草稿，点击发送即可修复')
   }
 
   const prefillComposer = (intent: WorkbenchIntent, text: string, targetChapterId?: string) => {
@@ -938,12 +999,13 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               {conversationLoading ? <Skeleton active paragraph={{ rows: 8 }} />
                 : messages.length || pendingJobs.length ? <>
                   {messages.map((item) => <MessageCard key={item.id} message={item} job={jobsByMessage[item.id]}
-                    nextChapterNumber={nextChapterNumber} publishingId={publishingId}
+                    chapters={overview.chapters} nextChapterNumber={nextChapterNumber} publishingId={publishingId}
                     onSave={setAssetDraft} onPublishChapter={publishAsChapter} onQuote={quoteToComposer} />)}
-                  {pendingJobs.map((job) => <MessageCard key={job.id} job={job} nextChapterNumber={nextChapterNumber}
+                  {pendingJobs.map((job) => <MessageCard key={job.id} job={job} chapters={overview.chapters} nextChapterNumber={nextChapterNumber}
                     publishingId={publishingId} onSave={setAssetDraft} onPublishChapter={publishAsChapter} onQuote={quoteToComposer} message={{
                       id: job.message_id, conversation_id: job.conversation_id, role: 'assistant', content: job.content,
-                      status: job.status, intent: job.intent, sources: job.sources, job_id: job.id, created_at: job.created_at,
+                      status: job.status, intent: job.intent, sources: job.sources, job_id: job.id,
+                      chapter_index: job.chapter_index, target_chapter_id: job.target_chapter_id, created_at: job.created_at,
                     }} />)}
                 </> : <EmptyConversationStarters
                   nextChapterNumber={nextChapterNumber}
@@ -965,7 +1027,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
             </div>}
             {(publishingId || assetActivity) && <div className="active-job-bar">
               <Spin size="small" />
-              <span>{assetActivity || `正在将第 ${nextChapterNumber} 章写入正式目录并更新故事记忆…`}</span>
+              <span>{assetActivity || '正在写入正式章节并刷新故事记忆…'}</span>
             </div>}
             {Object.values(jobs).filter((job) => ['failed', 'stopped', 'cancelled'].includes(job.status)).map((job) =>
               <div className="failed-job-bar" key={job.id}><span>{job.error || '任务未完成'}</span>
@@ -1034,6 +1096,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
         novelId={novelId}
         nextChapterNumber={nextChapterNumber}
         referenceIds={selectedAssetIds}
+        hasSettingAssets={overview.assets.some((asset) => ['world', 'character', 'outline'].includes(asset.kind))}
         guidance={wizardGuidance}
         storyPhase={storyPhase}
         plan={beatsPlan && beatsPlan.chapter_number === nextChapterNumber ? beatsPlan : undefined}

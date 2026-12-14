@@ -581,4 +581,39 @@ describe('conversation workbench', () => {
       expect.any(String),
     ))
   })
+
+  it('binds rewrite replies to the original chapter and overwrites it instead of appending chapter 2', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({
+      conversation,
+      messages: [{
+        id: 'message-rewrite', conversation_id: conversation.id, role: 'assistant',
+        content: '# 第一章 糨糊还没干\n\n子时刚过，门外传来三声轻敲。',
+        status: 'completed', intent: 'rewrite', sources: [], job_id: 'job-rewrite',
+        chapter_index: 0, target_chapter_id: 'chapter-1', created_at: '2026-12-14T08:38:00Z',
+      }],
+    })
+    api.job.mockResolvedValue({
+      ...completedJob, id: 'job-rewrite', message_id: 'message-rewrite', intent: 'rewrite',
+      chapter_index: 0, target_chapter_id: 'chapter-1',
+      content: '# 第一章 糨糊还没干\n\n子时刚过，门外传来三声轻敲。',
+    })
+    api.createAsset.mockResolvedValue({
+      ...chapterAsset, id: 'asset-rev1', version: 1, title: '第一章 糨糊还没干',
+      content: '# 第一章 糨糊还没干\n\n子时刚过，门外传来三声轻敲。',
+    })
+    api.adoptAsset.mockResolvedValue({ asset_id: 'asset-rev1', chapter_id: 'chapter-1', chapter_index: 0, chapter_version: 3 })
+
+    mount()
+
+    expect(await screen.findByRole('button', { name: /覆盖更新第 1 章/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /存为第 1 章修订稿/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /直接加入第 2 章/ })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /覆盖更新第 1 章/ }))
+    await waitFor(() => expect(api.adoptAsset).toHaveBeenCalledWith('novel-1', 'asset-rev1', {
+      expected_version: 1, acceptance: 'unreviewed',
+      target_chapter_id: 'chapter-1', expected_chapter_version: 3,
+    }))
+  })
 })

@@ -478,3 +478,55 @@ def test_byok_crypto_ssrf_and_cost_estimation() -> None:
     )
     # 0.6M * 2.0 + 0.4M * 0.5 + 0.5M * 3.0 = 1.2 + 0.2 + 1.5 = 2.9
     assert cost == 2.9
+
+
+@pytest.mark.asyncio
+async def test_workbench_continuity_tail_anti_cliche_and_unsaved_discussion() -> None:
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from application.workbench.beats import generate_next_chapter_beats
+    from application.workbench.service import (
+        _build_system_prompt,
+        _format_discussion_fallback,
+        _is_beats_write_request,
+        _previous_chapter_tail,
+    )
+
+    ch1 = SimpleNamespace(
+        id=uuid4(), chapter_index=0, title="三更别开门", version=1,
+        content="前情。" * 400 + "异兽喊了一声‘砚儿’，手机掉在了地上。",
+    )
+    novel = SimpleNamespace(chapters=[ch1])
+    tail_block, tail_src = _previous_chapter_tail(novel, 1, "write", None)
+    assert tail_block is not None and "手机掉在了地上" in tail_block and "硬衔接锚点" in tail_block
+    assert tail_src is not None and tail_src["source_type"] == "chapter"
+    assert _previous_chapter_tail(novel, 0, "write", None) == (None, None)
+    assert _is_beats_write_request(SimpleNamespace(intent="write", text="按已确认的场景节拍生成")) is True
+    assert _is_beats_write_request(SimpleNamespace(intent="discuss", text="场景节拍")) is False
+    assert "原创命名与反套壳约束" in _build_system_prompt("setting", "fantasy")
+
+    excerpt = _format_discussion_fallback([
+        {"role": "user", "intent": "discuss", "status": "completed", "content": "主角是挤地铁社畜，对应山海经里的讙"},
+    ])
+    assert "挤地铁社畜" in excerpt
+
+    captured: dict = {}
+
+    class _LLM:
+        async def structured_generate(self, *, prompt, schema, temperature, max_attempts):
+            captured["prompt"] = prompt
+            captured["temperature"] = temperature
+            return {
+                "title": "早高峰的异瞳猫", "chapter_goal": "引出讙的异常",
+                "beats": [{"location": "地铁口", "characters": "周野", "opponent_move": "闸机故障", "protagonist_action": "拍照", "dialogue_focus": "问保安", "outcome": "照片失真"}],
+                "exit_hook": "电梯门夹住一缕灰毛。",
+            }
+
+    await generate_next_chapter_beats(
+        _LLM(), novel_type="fantasy", title="山海异录", chapter_number=2,
+        guidance="", settings_text="", story_ledger={}, memory_context="",
+        previous_tail=ch1.content, used_titles=["三更别开门"], discussion_excerpt=excerpt,
+    )
+    assert captured["temperature"] == 0.65
+    assert "三更别开门" in captured["prompt"] and "挤地铁社畜" in captured["prompt"]
+    assert "手机掉在了地上" in captured["prompt"] and "严禁时间倒流" in captured["prompt"]

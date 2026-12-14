@@ -37,6 +37,8 @@ export interface WorkbenchMessage {
   intent: WorkbenchIntent | string | null
   sources: WorkbenchSource[]
   job_id: string | null
+  chapter_index?: number | null
+  target_chapter_id?: string | null
   retrieval_available?: boolean
   previous_attempts?: WorkbenchPreviousAttempt[]
   created_at: string
