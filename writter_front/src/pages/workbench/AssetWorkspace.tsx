@@ -372,22 +372,22 @@ export function AssetWorkspace({
 
   return <>
     <aside className="workbench-assets" aria-label="作品资产">
-      <header className="pane-heading"><div><span>ASSETS</span><h2>作品资产</h2></div>
+      <header className="pane-heading"><div><span>NOTES</span><h2>设定与资料</h2></div>
         <div className="asset-header-actions">
-          <Tooltip title="重建检索索引"><Button size="small" aria-label="重建检索索引" icon={<ReloadOutlined />} onClick={() => void reindex()} /></Tooltip>
-          <Tooltip title="新建资产"><Button size="small" aria-label="新建资产" icon={<FileAddOutlined />} onClick={() => setEditorDraft({ content: '' })} /></Tooltip>
+          <Tooltip title="新建设定/草稿"><Button size="small" aria-label="新建资产" icon={<FileAddOutlined />} onClick={() => setEditorDraft({ content: '' })}>新建</Button></Tooltip>
+          <Tooltip title="刷新检索索引"><Button size="small" type="text" aria-label="重建检索索引" icon={<ReloadOutlined />} onClick={() => void reindex()} /></Tooltip>
         </div>
       </header>
       <div className="asset-tab-wrap">
         <Segmented block size="small" value={activeTab} onChange={(value) => setActiveTab(value as 'assets' | 'ledger')}
-          options={[{ value: 'assets', label: `资产库 (${assets.length})` }, { value: 'ledger', label: '故事账本' }]} />
+          options={[{ value: 'assets', label: `设定与草稿 (${assets.length})` }, { value: 'ledger', label: '故事账本' }]} />
       </div>
       {activeTab === 'ledger' ? (
         <div className="asset-list">
           <StoryLedgerPanel novelId={novelId} onCarryToNextChapter={onCarryToNextChapter} />
         </div>
       ) : <>
-        <Input.Search aria-label="检索来源" placeholder="检索设定与已采用章节" enterButton={<FileSearchOutlined />}
+        <Input.Search aria-label="检索来源" placeholder="搜设定、人物或已写章节" enterButton={<FileSearchOutlined />}
           loading={searching} onSearch={(value) => void search(value)} />
         {assets.length >= 3 && (
           <div className="asset-kind-filters" role="group" aria-label="按类型筛选资产">

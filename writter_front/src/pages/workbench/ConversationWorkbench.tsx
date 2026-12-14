@@ -2,6 +2,7 @@ import {
   ArrowLeftOutlined,
   BookOutlined,
   BulbOutlined,
+  CheckCircleOutlined,
   CompassOutlined,
   EditOutlined,
   FolderOutlined,
@@ -11,9 +12,7 @@ import {
   LinkOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
-  MessageOutlined,
   MoonOutlined,
-  PlusOutlined,
   RedoOutlined,
   SaveOutlined,
   SendOutlined,
@@ -28,7 +27,6 @@ import {
   Drawer,
   Empty,
   Input,
-  Modal,
   Result,
   Segmented,
   Select,
@@ -46,6 +44,7 @@ import { createIdempotencyKey } from '@/api/idempotency'
 import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
 import { AppShell } from '@/components/AppShell'
 import { useAuthStore } from '@/stores/authStore'
+import type { ChapterSummary } from '@/types/novel'
 import type {
   WorkbenchAsset,
   WorkbenchIntent,
@@ -55,6 +54,8 @@ import type {
   WorkbenchSource,
 } from '@/types/workbench'
 import { AssetWorkspace, type AssetDraft } from './AssetWorkspace'
+import { ChapterNavigationSidebar } from './ChapterNavigationSidebar'
+import { ChapterReaderPanel } from './ChapterReaderPanel'
 import { ChapterWizardDrawer } from './ChapterWizardDrawer'
 import { DraftCanvasPanel } from './DraftCanvasDrawer'
 import './workbench.css'
@@ -67,12 +68,22 @@ const intentOptions: Array<{ value: WorkbenchIntent; label: string }> = [
 ]
 
 const QUICK_INTENTS: Array<{ value: WorkbenchIntent; label: string }> = [
-  { value: 'discuss', label: '自由讨论' },
-  { value: 'write', label: '直写正文' },
-  { value: 'continue', label: '顺接续写' },
-  { value: 'rewrite', label: '定向改写' },
-  { value: 'review', label: '审阅质检' },
+  { value: 'discuss', label: '帮我想剧情' },
+  { value: 'write', label: '直接写正文' },
+  { value: 'continue', label: '顺着续写' },
+  { value: 'rewrite', label: '改写润色' },
+  { value: 'review', label: '审阅挑刺' },
 ]
+
+const INTENT_PLACEHOLDERS: Record<WorkbenchIntent, string> = {
+  discuss: '聊灵感、问剧情漏洞，或告诉我下一幕想怎么发展（输入 / 切换模式）',
+  setting: '描述你想补充的人物动机、反派背景或世界规则…',
+  outline: '告诉我这一卷的高潮方向或想规划几章大纲…',
+  write: '写一句这一章最想发生的冲突或情节，AI 直接出正文…',
+  continue: '告诉我接下来往哪推进，AI 会紧贴目标章节自然往下续写…',
+  rewrite: '告诉我哪段不满意、想改成什么节奏或语气…',
+  review: '输入你想重点排查的问题（如：节奏是否拖沓、人物是否 OOC）…',
+}
 
 const SLASH_COMMANDS: Array<{ command: string; intent: WorkbenchIntent; label: string; hint: string }> = [
   { command: '/write', intent: 'write', label: '写作章节', hint: '按当前设定与节拍直接出正文' },
@@ -105,6 +116,14 @@ function readLayoutPrefs(): WorkbenchLayoutPrefs {
   } catch {
     return { leftOpen: true, rightOpen: true, nightMode: false }
   }
+}
+
+function inferChapterTitle(content: string, chapterNumber: number): string {
+  const firstLine = content.trim().split('\n')[0]?.replace(/^#+\s*/, '').trim() || ''
+  if (firstLine && firstLine.length <= 40 && !/[。！？!?]$/.test(firstLine)) {
+    return firstLine
+  }
+  return `第 ${chapterNumber} 章`
 }
 
 const terminalStatuses = new Set(['completed', 'failed', 'stopped', 'cancelled'])
@@ -140,13 +159,16 @@ interface ComposerPreset {
   id: number
   intent: WorkbenchIntent
   text: string
+  targetChapterId?: string
 }
 
-function MessageCard({ message, job, nextChapterNumber, onSave, onQuote }: {
+function MessageCard({ message, job, nextChapterNumber, publishingId, onSave, onPublishChapter, onQuote }: {
   message: WorkbenchMessage
   job?: WorkbenchJob
   nextChapterNumber: number
+  publishingId?: string
   onSave: (draft: AssetDraft) => void
+  onPublishChapter: (messageId: string, content: string) => Promise<void>
   onQuote: (quote: string) => void
 }) {
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -156,13 +178,14 @@ function MessageCard({ message, job, nextChapterNumber, onSave, onQuote }: {
   const assistant = message.role === 'assistant'
   const sources = job?.sources?.length ? job.sources : message.sources || []
   const previousAttempts = (job?.previous_attempts || message.previous_attempts || []).filter((attempt) => attempt.content.trim())
+  const isProse = Boolean(content && message.intent && proseIntents.has(message.intent))
   const rememberSelection = () => {
     const selection = window.getSelection()
     if (!selection || selection.isCollapsed || !bodyRef.current?.contains(selection.anchorNode)) return setSelected('')
     setSelected(selection.toString().trim())
   }
   return <article className={`conversation-message ${assistant ? 'assistant' : 'user'}`}>
-    <header><strong>{assistant ? '写作助手' : '我'}</strong>
+    <header><strong>{assistant ? 'AI 写作助手' : '我'}</strong>
       {message.intent && <Tag>{intentOptions.find((item) => item.value === message.intent)?.label || message.intent}</Tag>}
       {job && !terminalStatuses.has(job.status) && <Tag color="processing">{job.status}</Tag>}
     </header>
@@ -188,7 +211,12 @@ function MessageCard({ message, job, nextChapterNumber, onSave, onQuote }: {
     {assistant && (content || sources.length > 0) && <footer>
       {sources.length > 0 && <Button type="text" size="small" icon={<LinkOutlined />} aria-label={`查看来源 ${sources.length}`}
         onClick={() => setSourcesOpen(true)}>查看来源 ({sources.length})</Button>}
-      {content && message.intent && proseIntents.has(message.intent) && <Button type="link" size="small" icon={<SaveOutlined />}
+      {isProse && <Button type="primary" size="small" icon={<CheckCircleOutlined />}
+        loading={publishingId === message.id}
+        onClick={() => void onPublishChapter(message.id, content)}>
+        直接加入第 {nextChapterNumber} 章
+      </Button>}
+      {isProse && <Button type="link" size="small" icon={<SaveOutlined />}
         onClick={() => onSave({
           content, sourceMessageId: message.id, title: `第 ${nextChapterNumber} 章草稿`, kind: 'chapter',
         })}>存为第 {nextChapterNumber} 章草稿</Button>}
@@ -203,52 +231,32 @@ function MessageCard({ message, job, nextChapterNumber, onSave, onQuote }: {
   </article>
 }
 
-function ConversationList({ overview, activeId, loading, onSelect, onCreate, onRename }: {
-  overview?: WorkbenchOverview
-  activeId?: string
-  loading: boolean
-  onSelect: (id: string) => void
-  onCreate: () => void
-  onRename: (id: string, title: string) => void
-}) {
-  const [renaming, setRenaming] = useState<{ id: string; title: string }>()
-  return <aside className="workbench-conversations" aria-label="创作会话">
-    <header className="pane-heading"><div><span>SESSIONS</span><h2>创作会话</h2></div>
-      <Tooltip title="新建会话"><Button size="small" aria-label="新建会话" icon={<PlusOutlined />} onClick={onCreate} /></Tooltip></header>
-    <div className="conversation-list">
-      {loading ? <Skeleton active paragraph={{ rows: 6 }} /> : overview?.conversations.length ? overview.conversations.map((conversation) =>
-        <button type="button" className={activeId === conversation.id ? 'active' : ''} key={conversation.id}
-          onClick={() => onSelect(conversation.id)}>
-          <span><MessageOutlined /></span><span><strong>{conversation.title}</strong><small>{new Date(conversation.updated_at).toLocaleString('zh-CN')}</small></span>
-          <span role="button" tabIndex={0} aria-label={`重命名 ${conversation.title}`} onClick={(event) => {
-            event.stopPropagation(); setRenaming({ id: conversation.id, title: conversation.title })
-          }}><EditOutlined /></span>
-        </button>) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无会话" />}
-    </div>
-    <Modal title="重命名会话" open={Boolean(renaming)} onCancel={() => setRenaming(undefined)} okText="保存"
-      onOk={() => { if (renaming?.title.trim()) onRename(renaming.id, renaming.title.trim()); setRenaming(undefined) }}>
-      <Input aria-label="会话名称" value={renaming?.title || ''} maxLength={80}
-        onChange={(event) => setRenaming((value) => value ? { ...value, title: event.target.value } : value)} />
-    </Modal>
-  </aside>
-}
-
-function EmptyConversationStarters({ nextChapterNumber, onPrefill, onOpenWizard }: {
+function EmptyConversationStarters({ nextChapterNumber, hasChapters, onPrefill, onOpenWizard }: {
   nextChapterNumber: number
+  hasChapters: boolean
   onPrefill: (intent: WorkbenchIntent, text: string) => void
   onOpenWizard: () => void
 }) {
   return (
     <div className="empty-starters">
-      <p className="empty-starters-lead">当前会话还没有消息 · 选一个方向直接开写</p>
+      <p className="empty-starters-lead">
+        {hasChapters
+          ? '点左侧章节可直接阅读修改，或从下方选一个动作继续创作'
+          : '不知道从哪开始？点下面任意一张卡片，AI 立刻带你开写'}
+      </p>
       <div className="starter-card-grid">
+        <button type="button" className="starter-card primary" onClick={onOpenWizard}>
+          <ThunderboltOutlined />
+          <strong>写第 {nextChapterNumber} 章正文</strong>
+          <span>先出 3 个场景节拍卡，改满意后直接生成正文</span>
+        </button>
         <button
           type="button"
           className="starter-card"
-          onClick={() => onPrefill('setting', '请帮我梳理本作的核心卖点、主角反差与3位关键配角的利益冲突，输出可直接存为设定资产的精简卡片。')}
+          onClick={() => onPrefill('setting', '请帮我梳理本作的核心卖点、主角反差与3位关键配角的利益冲突，输出可直接保存的设定卡片。')}
         >
           <BulbOutlined />
-          <strong>1. 立核心设定与人物卡</strong>
+          <strong>立核心设定与人物卡</strong>
           <span>明确主角欲望、对手施压点与世界规则</span>
         </button>
         <button
@@ -257,13 +265,8 @@ function EmptyConversationStarters({ nextChapterNumber, onPrefill, onOpenWizard 
           onClick={() => onPrefill('outline', '请帮我规划前 10 章的剧情推进节奏表，每章包含核心冲突、爽点/反差和章尾断章钩子。')}
         >
           <CompassOutlined />
-          <strong>2. 规划前十章大纲与钩子</strong>
+          <strong>规划前十章大纲与钩子</strong>
           <span>先定黄金三章和首卷爽点节拍</span>
-        </button>
-        <button type="button" className="starter-card primary" onClick={onOpenWizard}>
-          <ThunderboltOutlined />
-          <strong>3. 三步节拍写第 {nextChapterNumber} 章</strong>
-          <span>自动读取账本与临期伏笔，确认节拍直出正文</span>
         </button>
       </div>
     </div>
@@ -274,6 +277,7 @@ function ConversationComposer({
   disabled,
   selectedAssets,
   chapters,
+  activeChapterId,
   preset,
   onRemoveAsset,
   onClearAssets,
@@ -282,6 +286,7 @@ function ConversationComposer({
   disabled: boolean
   selectedAssets: WorkbenchAsset[]
   chapters: WorkbenchOverview['chapters']
+  activeChapterId?: string
   preset?: ComposerPreset
   onRemoveAsset: (assetId: string) => void
   onClearAssets: () => void
@@ -289,15 +294,21 @@ function ConversationComposer({
 }) {
   const [text, setText] = useState(preset?.text ?? '')
   const [intent, setIntent] = useState<WorkbenchIntent>(preset?.intent ?? 'discuss')
-  const [chapterId, setChapterId] = useState<string>()
+  const [chapterId, setChapterId] = useState<string | undefined>(preset?.targetChapterId)
   const [sending, setSending] = useState(false)
   const assetsCount = selectedAssets.length
   const needsChapter = ['continue', 'rewrite', 'review'].includes(intent)
   const missingContext = needsChapter && !chapterId && assetsCount === 0
 
-  const changeIntent = (value: WorkbenchIntent) => {
+  const changeIntent = (value: WorkbenchIntent, autoBindChapter = false) => {
     setIntent(value)
-    if (!['continue', 'rewrite', 'review'].includes(value)) setChapterId(undefined)
+    if (!['continue', 'rewrite', 'review'].includes(value)) {
+      setChapterId(undefined)
+      return
+    }
+    if (autoBindChapter && !chapterId && assetsCount === 0 && chapters.length > 0) {
+      setChapterId(activeChapterId || chapters[chapters.length - 1].id)
+    }
   }
 
   const slashQuery = text.startsWith('/') && !text.includes('\n') && !text.includes(' ') ? text.toLowerCase() : ''
@@ -306,7 +317,7 @@ function ConversationComposer({
     : []
 
   const applySlashCommand = (cmd: typeof SLASH_COMMANDS[number]) => {
-    changeIntent(cmd.intent)
+    changeIntent(cmd.intent, true)
     setText('')
   }
 
@@ -315,7 +326,7 @@ function ConversationComposer({
     if (match) {
       const hit = SLASH_COMMANDS.find((item) => item.command === match[1])
       if (hit) {
-        changeIntent(hit.intent)
+        changeIntent(hit.intent, true)
         setText(match[2])
         return
       }
@@ -346,7 +357,7 @@ function ConversationComposer({
 
     {assetsCount > 0 && (
       <div className="composer-refs" aria-label="已引用资产">
-        <span className="composer-refs-label">引用中：</span>
+        <span className="composer-refs-label">附带资料：</span>
         {selectedAssets.map((asset) => (
           <Tag key={asset.id} closable onClose={() => onRemoveAsset(asset.id)}>
             {asset.title}
@@ -365,22 +376,26 @@ function ConversationComposer({
             key={item.value}
             type="button"
             className={intent === item.value ? 'active' : ''}
-            onClick={() => changeIntent(item.value)}
+            onClick={() => changeIntent(item.value, true)}
           >
             {item.label}
           </button>
         ))}
       </div>
-      <Select size="small" aria-label="创作意图" value={intent} onChange={changeIntent} options={intentOptions} />
+      <Select size="small" aria-label="创作意图" value={intent} onChange={(value) => changeIntent(value, false)} options={intentOptions} />
       {needsChapter && <Select size="small" aria-label="目标章节" value={chapterId} onChange={setChapterId}
-        placeholder={assetsCount ? '可选：选择正式章节' : '选择章节或引用资产'}
+        placeholder={assetsCount ? '可选：选择正式章节' : '选择要处理的章节'}
         options={chapters.map((chapter) => ({ value: chapter.id, label: `第 ${chapter.chapter_index + 1} 章 · ${chapter.title}` }))} />}
       <span className="composer-meta-hint">
-        {assetsCount ? `已引用 ${assetsCount} 项资产` : '输入 / 呼出指令 · Enter 发送'}
+        {missingContext
+          ? '请先选择一章，或在右侧勾选草稿'
+          : assetsCount
+            ? `已附带 ${assetsCount} 项资料`
+            : 'Enter 发送 · Shift+Enter 换行'}
       </span>
     </div>
     <Input.TextArea aria-label="对话内容" value={text} onChange={(event) => handleTextChange(event.target.value)}
-      autoSize={{ minRows: 2, maxRows: 7 }} placeholder="写下要讨论、规划或创作的内容（输入 / 切换模式）"
+      autoSize={{ minRows: 2, maxRows: 7 }} placeholder={INTENT_PLACEHOLDERS[intent]}
       onPressEnter={(event) => { if (!event.shiftKey) { event.preventDefault(); void send() } }} />
     <Button type="primary" aria-label="发送" icon={<SendOutlined />} loading={sending}
       disabled={disabled || !text.trim() || missingContext} onClick={() => void send()} />
@@ -402,6 +417,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const [overviewLoading, setOverviewLoading] = useState(true)
   const [fatalError, setFatalError] = useState('')
   const [activeConversationId, setActiveConversationId] = useState<string>()
+  const [activeChapterId, setActiveChapterId] = useState<string>()
   const [messages, setMessages] = useState<WorkbenchMessage[]>([])
   const [jobs, setJobs] = useState<Record<string, WorkbenchJob>>({})
   const [conversationLoading, setConversationLoading] = useState(false)
@@ -411,6 +427,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardGuidance, setWizardGuidance] = useState<{ key: number; text: string }>({ key: 0, text: '' })
   const [canvasAssetId, setCanvasAssetId] = useState<string>()
+  const [publishingId, setPublishingId] = useState<string>()
   const [mobilePane, setMobilePane] = useState<'sessions' | 'chat' | 'assets'>('chat')
   const [streamError, setStreamError] = useState('')
   const [layout, setLayout] = useState<WorkbenchLayoutPrefs>(() => readLayoutPrefs())
@@ -441,13 +458,14 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     setOverview(value)
     setActiveConversationId((current) => value.conversations.some((item) => item.id === current)
       ? current : value.conversations[0]?.id)
+    return value
   }, [novelId])
 
   useEffect(() => {
     const controller = new AbortController()
     queueMicrotask(() => {
       if (controller.signal.aborted) return
-      setOverviewLoading(true); setFatalError(''); setSelectedAssetIds([]); setCanvasAssetId(undefined)
+      setOverviewLoading(true); setFatalError(''); setSelectedAssetIds([]); setCanvasAssetId(undefined); setActiveChapterId(undefined)
       void loadOverview(controller.signal).catch((error) => {
         if (!controller.signal.aborted) setFatalError(workbenchErrorMessage(error))
       }).finally(() => { if (!controller.signal.aborted) setOverviewLoading(false) })
@@ -556,6 +574,31 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     } catch (error) { message.error(workbenchErrorMessage(error)) }
   }
 
+  const nextChapterNumber = (overview?.chapters.length ?? 0) + 1
+
+  const publishAsChapter = async (messageId: string, content: string) => {
+    setPublishingId(messageId)
+    try {
+      const title = inferChapterTitle(content, nextChapterNumber)
+      const created = await workbenchApi.createAsset(novelId, {
+        title, kind: 'chapter', content, source_message_id: messageId,
+      })
+      const receipt = await workbenchApi.adoptAsset(novelId, created.id, {
+        expected_version: created.version,
+        acceptance: 'unreviewed',
+        chapter_index: nextChapterNumber - 1,
+      })
+      await loadOverview()
+      setCanvasAssetId(undefined)
+      setActiveChapterId(receipt.chapter_id)
+      message.success(`已直接加入本书第 ${receipt.chapter_index + 1} 章，并已更新故事记忆`)
+    } catch (error) {
+      message.error(workbenchErrorMessage(error))
+    } finally {
+      setPublishingId(undefined)
+    }
+  }
+
   const repairIssue = (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => {
     setSelectedAssetIds((current) => current.includes(asset.id) ? current : [...current, asset.id])
     const lines = [
@@ -566,12 +609,17 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     ]
     setComposerPreset({ id: Date.now(), intent: 'rewrite', text: lines.join('\n') })
     setMobilePane('chat')
-    message.info('已带入审阅问题并勾选对应草稿，点击发送即可修复')
+    message.info('已带入审阅问题并附带对应草稿，点击发送即可修复')
   }
 
-  const prefillComposer = (intent: WorkbenchIntent, text: string) => {
-    setComposerPreset({ id: Date.now(), intent, text })
+  const prefillComposer = (intent: WorkbenchIntent, text: string, targetChapterId?: string) => {
+    setComposerPreset({ id: Date.now(), intent, text, targetChapterId })
     setMobilePane('chat')
+  }
+
+  const bindChapterAction = (chapter: ChapterSummary, intent: 'continue' | 'rewrite' | 'review', promptText: string) => {
+    prefillComposer(intent, promptText, chapter.id)
+    message.info(`已锁定第 ${chapter.chapter_index + 1} 章，可直接补充要求后点发送`)
   }
 
   const quoteToComposer = (quote: string) => {
@@ -584,7 +632,6 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     setWizardOpen(true)
   }
 
-  const nextChapterNumber = (overview?.chapters.length ?? 0) + 1
   const jobsByMessage = useMemo(() => Object.fromEntries(Object.values(jobs).map((job) => [job.message_id, job])), [jobs])
   const pendingJobs = Object.values(jobs).filter((job) => !messages.some((item) => item.id === job.message_id))
   const selectedAssets = useMemo(
@@ -595,8 +642,13 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     () => (overview?.assets || []).find((asset) => asset.id === canvasAssetId),
     [canvasAssetId, overview?.assets],
   )
+  const activeChapter = useMemo(
+    () => (overview?.chapters || []).find((chapter) => chapter.id === activeChapterId),
+    [activeChapterId, overview?.chapters],
+  )
 
-  const showLeft = !focusMode && layout.leftOpen && !canvasAsset
+  const hasSplitPane = Boolean(canvasAsset || activeChapter)
+  const showLeft = !focusMode && layout.leftOpen
   const showRight = !focusMode && layout.rightOpen
 
   if (fatalError) return <AppShell><Result status="error" title="工作台无法加载" subTitle={fatalError}
@@ -610,14 +662,14 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
       className={`conversation-workbench${layout.nightMode ? ' workbench-night' : ''}${focusMode ? ' workbench-focus' : ''}`}
       data-left-open={String(showLeft)}
       data-right-open={String(showRight)}
-      data-canvas-open={String(Boolean(canvasAsset))}
+      data-canvas-open={String(hasSplitPane)}
     >
       <header className="workbench-header">
         <div className="workbench-header-left">
           <Tooltip title="返回书架">
             <Link to="/"><Button type="text" aria-label="返回书架" icon={<ArrowLeftOutlined />} /></Link>
           </Tooltip>
-          <Tooltip title={showLeft ? '收起会话栏' : '展开会话栏'}>
+          <Tooltip title={showLeft ? '收起章节目录' : '展开章节目录'}>
             <Button
               type="text"
               aria-label="切换会话栏"
@@ -647,7 +699,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               onClick={() => setFocusMode((value) => !value)}
             />
           </Tooltip>
-          <Tooltip title={showRight ? '收起资产与账本栏' : '展开资产与账本栏'}>
+          <Tooltip title={showRight ? '收起设定与账本' : '展开设定与账本'}>
             <Button
               size="small"
               type={showRight ? 'default' : 'text'}
@@ -668,40 +720,60 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               onClick={() => setLayout((prev) => ({ ...prev, nightMode: !prev.nightMode }))}
             />
           </Tooltip>
-          <Link to={`/novels/${novelId}/studio`}><Button size="small" icon={<BookOutlined />}>原工作台</Button></Link>
+          <Tooltip title="切换到全自动分步写书流水线">
+            <Link to={`/novels/${novelId}/studio`}><Button size="small" icon={<BookOutlined />}>自动流水线</Button></Link>
+          </Tooltip>
         </div>
       </header>
 
       <Segmented className="workbench-mobile-tabs" block value={mobilePane} onChange={setMobilePane} options={[
-        { value: 'sessions', label: <span><MessageOutlined />会话</span> },
-        { value: 'chat', label: <span><EditOutlined />对话</span> },
-        { value: 'assets', label: <span><FolderOutlined />资产</span> },
+        { value: 'sessions', label: <span><BookOutlined />目录</span> },
+        { value: 'chat', label: <span><EditOutlined />创作</span> },
+        { value: 'assets', label: <span><FolderOutlined />资料</span> },
       ]} />
 
       <div className="workbench-grid">
         {showLeft && (
           <div className={mobilePane === 'sessions' ? 'mobile-active' : ''}>
-            <ConversationList overview={overview} activeId={activeConversationId} loading={overviewLoading}
-              onSelect={(id) => { setActiveConversationId(id); setMobilePane('chat') }}
-              onCreate={() => void createConversation()} onRename={(id, title) => void renameConversation(id, title)} />
+            <ChapterNavigationSidebar
+              novelId={novelId}
+              novelTitle={overview.novel.title || '未命名作品'}
+              overview={overview}
+              activeConversationId={activeConversationId}
+              activeChapterId={activeChapter?.id}
+              nextChapterNumber={nextChapterNumber}
+              loading={overviewLoading}
+              disabledWrite={!activeConversationId}
+              onSelectChapter={(chapter) => {
+                setCanvasAssetId(undefined)
+                setActiveChapterId(chapter.id)
+                setMobilePane('chat')
+              }}
+              onStartNextChapter={() => openWizardWithGuidance('')}
+              onSelectConversation={(id) => { setActiveConversationId(id); setMobilePane('chat') }}
+              onCreateConversation={() => void createConversation()}
+              onRenameConversation={(id, title) => void renameConversation(id, title)}
+            />
           </div>
         )}
 
-        <div className={`workbench-stage${canvasAsset ? ' has-canvas' : ''} ${mobilePane === 'chat' ? 'mobile-active' : ''}`}>
+        <div className={`workbench-stage${hasSplitPane ? ' has-canvas' : ''} ${mobilePane === 'chat' ? 'mobile-active' : ''}`}>
           <section className="workbench-chat" aria-label="对话编辑区">
             {streamError && <Alert closable type="warning" showIcon title={streamError} onClose={() => setStreamError('')} />}
             <div className="message-list" aria-live="polite">
               {conversationLoading ? <Skeleton active paragraph={{ rows: 8 }} /> : !activeConversationId ? <Empty description="新建一个会话开始创作" />
                 : messages.length || pendingJobs.length ? <>
                   {messages.map((item) => <MessageCard key={item.id} message={item} job={jobsByMessage[item.id]}
-                    nextChapterNumber={nextChapterNumber} onSave={setAssetDraft} onQuote={quoteToComposer} />)}
+                    nextChapterNumber={nextChapterNumber} publishingId={publishingId}
+                    onSave={setAssetDraft} onPublishChapter={publishAsChapter} onQuote={quoteToComposer} />)}
                   {pendingJobs.map((job) => <MessageCard key={job.id} job={job} nextChapterNumber={nextChapterNumber}
-                    onSave={setAssetDraft} onQuote={quoteToComposer} message={{
+                    publishingId={publishingId} onSave={setAssetDraft} onPublishChapter={publishAsChapter} onQuote={quoteToComposer} message={{
                       id: job.message_id, conversation_id: job.conversation_id, role: 'assistant', content: job.content,
                       status: job.status, intent: job.intent, sources: job.sources, job_id: job.id, created_at: job.created_at,
                     }} />)}
                 </> : <EmptyConversationStarters
                   nextChapterNumber={nextChapterNumber}
+                  hasChapters={overview.chapters.length > 0}
                   onPrefill={prefillComposer}
                   onOpenWizard={() => openWizardWithGuidance('')}
                 />}
@@ -720,6 +792,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               disabled={!activeConversationId}
               selectedAssets={selectedAssets}
               chapters={overview.chapters}
+              activeChapterId={activeChapter?.id}
               preset={composerPreset}
               onRemoveAsset={(assetId) => setSelectedAssetIds((ids) => ids.filter((id) => id !== assetId))}
               onClearAssets={() => setSelectedAssetIds([])}
@@ -727,14 +800,25 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
             />
           </section>
 
-          {canvasAsset && (
+          {canvasAsset ? (
             <DraftCanvasPanel
               novelId={novelId}
               asset={canvasAsset}
               onClose={() => setCanvasAssetId(undefined)}
               onSaved={() => void loadOverview()}
             />
-          )}
+          ) : activeChapter ? (
+            <ChapterReaderPanel
+              key={`${activeChapter.id}:${activeChapter.version}`}
+              novelId={novelId}
+              chapterSummary={activeChapter}
+              onClose={() => setActiveChapterId(undefined)}
+              onSaved={() => void loadOverview()}
+              onContinueChapter={(chapter) => bindChapterAction(chapter, 'continue', `紧接第 ${chapter.chapter_index + 1} 章结尾自然往下续写，保持人物语气和节奏连贯：`)}
+              onRewriteChapter={(chapter) => bindChapterAction(chapter, 'rewrite', `请润色改写第 ${chapter.chapter_index + 1} 章，去掉 AI 腔、增加对白交锋与细节画面感：`)}
+              onReviewChapter={(chapter) => bindChapterAction(chapter, 'review', `请帮我审阅第 ${chapter.chapter_index + 1} 章的逻辑漏洞、人物一致性和阅读爽感，并给出可直接修改的建议。`)}
+            />
+          ) : null}
         </div>
 
         {showRight && (
@@ -752,6 +836,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               onChanged={() => void loadOverview()}
               onRepairIssue={repairIssue}
               onOpenCanvas={(asset) => {
+                setActiveChapterId(undefined)
                 setCanvasAssetId(asset.id)
                 setMobilePane('chat')
               }}

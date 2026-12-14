@@ -185,6 +185,69 @@
   padding: 8px 12px 0;
 }
 
+.sidebar-primary-cta {
+  padding: 12px 12px 8px;
+}
+
+.sidebar-tab-wrap {
+  padding: 0 12px 8px;
+  border-bottom: 1px solid var(--wb-border);
+}
+
+.sessions-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  font-size: 11px;
+  color: var(--wb-muted);
+  border-bottom: 1px solid var(--wb-border-soft);
+}
+
+.chapter-toc-icon {
+  color: #9b6b56;
+}
+
+.chapter-toc-arrow {
+  color: var(--wb-muted);
+  font-size: 15px;
+  text-align: center;
+}
+
+.chapter-toc-empty {
+  padding: 20px 14px;
+  text-align: center;
+}
+
+.chapter-toc-empty p {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--wb-muted);
+}
+
+.sidebar-footer {
+  padding: 10px 12px;
+  border-top: 1px solid var(--wb-border);
+  background: var(--wb-surface-alt);
+}
+
+.chapter-reader-body {
+  padding-top: 10px;
+}
+
+.chapter-quick-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chapter-title-input {
+  font-weight: 600;
+}
+
 .asset-kind-filters {
   display: flex;
   gap: 4px;

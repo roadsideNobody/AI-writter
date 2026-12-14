@@ -13,7 +13,7 @@ const { api, novelApi } = vi.hoisted(() => ({
     createAsset: vi.fn(), updateAsset: vi.fn(), assetVersions: vi.fn(), copyAsset: vi.fn(),
     reviewAsset: vi.fn(), adoptAsset: vi.fn(), patchAssetSpan: vi.fn(), storyLedger: vi.fn(), planNextChapterBeats: vi.fn(), search: vi.fn(), reindex: vi.fn(),
   },
-  novelApi: { list: vi.fn() },
+  novelApi: { list: vi.fn(), chapter: vi.fn(), updateChapter: vi.fn(), exportManuscript: vi.fn() },
 }))
 
 vi.mock('@/components/AppShell', () => ({ AppShell: ({ children }: { children: ReactNode }) => children }))
@@ -175,7 +175,8 @@ describe('conversation workbench', () => {
     fireEvent.mouseDown(await screen.findByRole('combobox', { name: '创作意图' }))
     fireEvent.click(await screen.findByText('改写'))
     fireEvent.mouseDown(screen.getByRole('combobox', { name: '目标章节' }))
-    fireEvent.click(await screen.findByText(/第 1 章/))
+    const chapterMatches = await screen.findAllByText(/第 1 章/)
+    fireEvent.click(chapterMatches[chapterMatches.length - 1])
     fireEvent.mouseDown(screen.getByRole('combobox', { name: '创作意图' }))
     fireEvent.click(await screen.findByText('讨论'))
     await userEvent.type(screen.getByRole('textbox', { name: '对话内容' }), '只讨论下一幕')
@@ -380,14 +381,25 @@ describe('conversation workbench', () => {
 
     mount()
 
-    expect(await screen.findByText(/1\. 立核心设定与人物卡/)).toBeInTheDocument()
+    expect(await screen.findByText(/立核心设定与人物卡/)).toBeInTheDocument()
 
     // Focus mode hides both sidebars; toggling back restores them
     fireEvent.click(screen.getByRole('button', { name: '专注写作模式' }))
-    expect(screen.queryByLabelText('创作会话')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('章节与会话')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('作品资产')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '专注写作模式' }))
     expect(screen.getByLabelText('作品资产')).toBeInTheDocument()
+
+    // Clicking a chapter in the left TOC opens live Chapter Reader and binds AI Continue
+    novelApi.chapter.mockResolvedValue({
+      id: 'chapter-1', chapter_index: 0, title: '第一章', content: '站台上的灯一盏盏灭了。',
+      word_count: 11, status: 'draft', version: 3,
+    })
+    fireEvent.click(await screen.findByText(/第 1 章 · 第一章/))
+    expect(await screen.findByLabelText('正式章节阅读与编辑')).toBeInTheDocument()
+    expect(await screen.findByDisplayValue('站台上的灯一盏盏灭了。')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /让 AI 顺着续写/ }))
+    expect((screen.getByRole('textbox', { name: '对话内容' }) as HTMLTextAreaElement).value).toContain('第 1 章')
 
     // Night mode toggle updates workbench class
     fireEvent.click(screen.getByRole('button', { name: '切换夜间护眼模式' }))
@@ -402,6 +414,7 @@ describe('conversation workbench', () => {
 
     // Slash command switches intent and strips prefix cleanly
     const input = screen.getByRole('textbox', { name: '对话内容' })
+    await userEvent.clear(input)
     await userEvent.type(input, '/write 雨夜进站')
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(api.createMessage).toHaveBeenCalledWith(
@@ -409,5 +422,27 @@ describe('conversation workbench', () => {
       { text: '雨夜进站', intent: 'write', reference_ids: [] },
       expect.any(String),
     ))
+  })
+
+  it('publishes AI prose reply directly as the next official chapter in one click', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [{
+      id: 'message-prose', conversation_id: conversation.id, role: 'assistant',
+      content: '夜班车停在三号站台，门开了一条缝。',
+      status: 'completed', intent: 'write', sources: [], job_id: 'job-prose', created_at: '2026-10-13T08:02:00Z',
+    }] })
+    api.job.mockResolvedValue({ ...completedJob, id: 'job-prose', message_id: 'message-prose', intent: 'write', content: '夜班车停在三号站台，门开了一条缝。' })
+    api.createAsset.mockResolvedValue({ ...chapterAsset, id: 'asset-new', version: 1, title: '第 2 章', content: '夜班车停在三号站台，门开了一条缝。' })
+    api.adoptAsset.mockResolvedValue({ asset_id: 'asset-new', chapter_id: 'chapter-2', chapter_index: 1, chapter_version: 1 })
+
+    mount()
+
+    fireEvent.click(await screen.findByRole('button', { name: /直接加入第 2 章/ }))
+    await waitFor(() => expect(api.createAsset).toHaveBeenCalledWith('novel-1', expect.objectContaining({
+      kind: 'chapter', source_message_id: 'message-prose',
+    })))
+    await waitFor(() => expect(api.adoptAsset).toHaveBeenCalledWith('novel-1', 'asset-new', {
+      expected_version: 1, acceptance: 'unreviewed', chapter_index: 1,
+    }))
   })
 })
