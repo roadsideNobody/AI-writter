@@ -43,9 +43,9 @@
 | **P2** | `REQ-09` | 轻量“三步半自动创作流”融合双工作台心智 | 产品架构 | `ChapterWizardDrawer.tsx`, `beats.py`, `workbench_router.py` | 4 人日 | 高（统一入口） | ★★★★☆ | 已完成 |
 | **P2** | `REQ-10` | 对话工作台集成“动态故事账本”与采纳状态 Diff 确认 | 用户体验 / 逻辑 | `StoryLedgerPanel.tsx`, `AssetWorkspace.tsx`, `workbench_router.py` | 3.5 人日 | 高（设定可见可控） | ★★★☆☆ | 已完成只读看板 |
 | **P2** | `REQ-11` | 长篇记忆与混合检索升级（修 M/L 层 + 别名扩展 + 伏笔置顶） | 连贯性 / 逻辑 | `postgres_memory.py`, `continuity.py`, `workbench/retrieval.py` | 5 人日 | 高（50章+长程不崩） | ★★★☆☆ | 已完成核心项（向量召回待评测集） |
-| **P3** | `REQ-12` | `research_service` 交付升级（统计 JSON → 叙事节拍与风格锚点） | 去 AI 味 / 题材感 | `research_service`, `application/research/materials.py` | 4 人日 | 中高（强化网感） | ★★★☆☆ | 待实施 |
+| **P3** | `REQ-12` | `research_service` 交付升级（统计 JSON → 叙事节拍与风格锚点） | 去 AI 味 / 题材感 | `application/research/materials.py` | 4 人日 | 中高（强化网感） | ★★★☆☆ | 已完成 |
 | **P3** | `REQ-13` | 面向作者的“网文可读性体检雷达”可视化 | 用户体验 | `readability.ts`, `DraftCanvasDrawer.tsx`, `prose_polish.py` | 2.5 人日 | 中（降低理解门槛） | ★★★☆☆ | 已完成 |
-| **P3** | `REQ-14` | 多分支写作对比 + 记忆快照联动回滚 | 用户体验 / 逻辑 | `workbench_repository.py`, `postgres_memory.py` | 4 人日 | 中（杜绝幽灵记忆） | ★★☆☆☆ | 待实施 |
+| **P3** | `REQ-14` | 多分支写作对比 + 记忆快照联动回滚 | 用户体验 / 逻辑 | `repository.py`, `workbench_repository.py`, `AssetWorkspace.tsx` | 4 人日 | 中（杜绝幽灵记忆） | ★★☆☆☆ | 已完成 |
 
 ---
 

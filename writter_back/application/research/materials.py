@@ -91,8 +91,47 @@ def with_research_material(node):
     return run
 
 
+_PATTERN_HINTS: dict[str, str] = {
+    "immediate_crisis": "开篇前500字直接抛出现实危机与切身损失，不先铺世界观百科",
+    "resource_rivalry": "围绕稀缺资源、筹码或名额展开多方争夺，推进须付出真实代价",
+    "information_asymmetry": "利用双方掌握的信息差制造试探、误判与反转博弈",
+    "social_pressure": "用职场、宗门或熟人关系网施压，把内在矛盾外化为当面对白",
+    "countdown_deadline": "设置明确倒计时或期限节点，迫使主角立即做选择",
+}
+
+
+def _top_keys(counts: object, limit: int = 3) -> list[str]:
+    if not isinstance(counts, dict):
+        return []
+    ranked = sorted(
+        ((str(k), int(v)) for k, v in counts.items() if isinstance(v, (int, float)) and v > 0),
+        key=lambda item: (-item[1], item[0]),
+    )
+    return [key for key, _ in ranked[:limit]]
+
+
+def format_material_guidance(material: dict, stage: str) -> str:
+    """Turn statistical research counters into actionable narrative beat guidance."""
+    openings = _top_keys(material.get("opening_pattern_counts"))
+    mechanisms = _top_keys(material.get("mechanism_counts"))
+    guidance = [str(item).strip() for item in (material.get("writing_guidance") or []) if str(item).strip()][:5]
+    rules = [str(item).strip() for item in (material.get("originality_rules") or []) if str(item).strip()][:3]
+    lines: list[str] = [f"【题材叙事节拍与风格锚点（阶段：{stage}）】"]
+    if openings:
+        mapped = "；".join(_PATTERN_HINTS.get(key, key) for key in openings)
+        lines.append(f"- 推荐开场范式：{mapped}")
+    if mechanisms:
+        mapped = "；".join(_PATTERN_HINTS.get(key, key) for key in mechanisms)
+        lines.append(f"- 核心冲突推进机制：{mapped}")
+    for tip in guidance:
+        lines.append(f"- 写法指引：{tip}")
+    if rules:
+        lines.append(f"- 原创底线：{'；'.join(rules)}")
+    return "\n".join(lines)
+
+
 def material_prompt_block(brief: dict | None, stage: str) -> str:
-    """为各创作阶段提供同一版本的机制资料及证据边界。"""
+    """为各创作阶段提供同一版本的机制资料、叙事节拍范式及证据边界。"""
     material = (brief or {}).get("research_material") or {}
     if material.get("status") != "applied":
         return ""
@@ -103,8 +142,10 @@ def material_prompt_block(brief: dict | None, stage: str) -> str:
     )}
     selected["clusters"] = (material.get("clusters") or [])[:12]
     selected["evidence_sample_ids"] = (material.get("evidence_sample_ids") or [])[:20]
+    actionable = format_material_guidance(material, stage)
     return (
-        "\n【已审核写作素材】\n" + json.dumps(selected, ensure_ascii=False)
+        f"\n{actionable}\n"
+        "\n【已审核写作素材（证据与溯源）】\n" + json.dumps(selected, ensure_ascii=False)
         + f"\n当前阶段：{stage}。从素材中选择适合本书的机制，转化为原创冲突、行动、"
         "信息差与后果；大纲明确落实位置，正文兑现，审读检查是否兑现。"
         "不用照搬全部机制；不得复制原文、专名或独特设定组合。"

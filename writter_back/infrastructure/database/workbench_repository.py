@@ -179,6 +179,10 @@ async def replace_adopted_chapter(session, tenant, novel, novel_row, target, cha
         tenant_id=UUID(tenant), novel_id=UUID(novel), content=prepared["story_state"],
         meta_data={"type": "story_state", "chapter_index": chapter.chapter_index},
     ))
+    session.add(MemoryModel(
+        tenant_id=UUID(tenant), novel_id=UUID(novel), content=prepared["story_state"],
+        meta_data={"type": "story_state_snapshot", "chapter_index": chapter.chapter_index},
+    ))
     await _delete_plan_executions(session, UUID(tenant), UUID(novel), chapter.chapter_index + 1, from_chapter=False)
     update_adopted_progress(novel_row, chapters)
     _mark_edit_checkpoint_sync(novel_row, chapter.updated_at)

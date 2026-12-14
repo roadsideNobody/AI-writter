@@ -255,3 +255,50 @@ def test_bloated_story_state_projection_preserves_locations_weapons_and_transiti
 
     due = due_foreshadowing_block(raw_memory, chapter_number=3)
     assert "锁屏手机称老周那部在我这里" in due
+
+
+def test_research_material_prompt_transforms_counts_into_narrative_guidance() -> None:
+    from application.research.materials import material_prompt_block
+
+    brief = {
+        "research_material": {
+            "status": "applied",
+            "knowledge_version_id": "kv-1",
+            "project_genre": "suspense",
+            "version": 2,
+            "digest": "abc",
+            "opening_pattern_counts": {"immediate_crisis": 8, "social_pressure": 3},
+            "mechanism_counts": {"information_asymmetry": 6},
+            "writing_guidance": ["前500字建立具体损失"],
+            "originality_rules": ["禁照搬专名"],
+            "limitations": [],
+            "clusters": [],
+            "evidence_sample_ids": ["s1"],
+        }
+    }
+    block = material_prompt_block(brief, "chapter_outline")
+    assert "题材叙事节拍与风格锚点" in block
+    assert "开篇前500字直接抛出现实危机" in block
+    assert "利用双方掌握的信息差" in block
+    assert "kv-1" in block
+
+
+def test_add_continuity_memories_writes_story_state_snapshot() -> None:
+    from uuid import uuid4
+    from infrastructure.database.repository import _add_continuity_memories
+    from service.entities.chapter import Chapter
+
+    added: list[object] = []
+
+    class FakeSession:
+        def add(self, obj):
+            added.append(obj)
+
+    ch = Chapter(title="第一章", content="正文", chapter_index=0)
+    _add_continuity_memories(
+        FakeSession(), uuid4(), uuid4(), ch, "mem", {"type": "chapter", "chapter_index": 0},
+        "摘要", '{"timeline": {}}', None,
+    )
+    types = [getattr(item, "meta_data", {}).get("type") for item in added]
+    assert "story_state" in types
+    assert "story_state_snapshot" in types

@@ -261,6 +261,8 @@ export function AssetWorkspace({ novelId, assets, legacySources, chapters, selec
   const [editorDraft, setEditorDraft] = useState<AssetDraft>()
   const [editing, setEditing] = useState<WorkbenchAsset>()
   const [history, setHistory] = useState<WorkbenchAsset[]>([])
+  const [historyAsset, setHistoryAsset] = useState<WorkbenchAsset>()
+  const [compareVersion, setCompareVersion] = useState<WorkbenchAsset>()
   const [historyOpen, setHistoryOpen] = useState(false)
   const [copying, setCopying] = useState<WorkbenchAsset>()
   const [novels, setNovels] = useState<NovelResponse[]>([])
@@ -280,9 +282,23 @@ export function AssetWorkspace({ novelId, assets, legacySources, chapters, selec
     checked ? [...selectedIds, assetId] : selectedIds.filter((id) => id !== assetId),
   )
   const openHistory = async (asset: WorkbenchAsset) => {
+    setHistoryAsset(asset)
+    setCompareVersion(undefined)
     setHistoryOpen(true)
     try { setHistory(await workbenchApi.assetVersions(novelId, asset.id)) }
     catch (error) { message.error(workbenchErrorMessage(error)) }
+  }
+  const restoreVersion = async (version: WorkbenchAsset) => {
+    if (!historyAsset) return
+    try {
+      await workbenchApi.updateAsset(novelId, historyAsset.id, {
+        title: version.title, kind: historyAsset.kind, content: version.content, expected_version: historyAsset.version,
+      })
+      message.success(`已将 v${version.version} 恢复为新版本`)
+      setHistoryOpen(false)
+      setCompareVersion(undefined)
+      onChanged()
+    } catch (error) { message.error(workbenchErrorMessage(error)) }
   }
   const openCopy = async (asset: WorkbenchAsset) => {
     setCopying(asset)
@@ -363,9 +379,20 @@ export function AssetWorkspace({ novelId, assets, legacySources, chapters, selec
     </aside>
     <AssetEditor novelId={novelId} draft={editorDraft || draft} editing={editing}
       onClose={() => { setEditorDraft(undefined); setEditing(undefined); if (draft) onDraftConsumed() }} onSaved={onChanged} />
-    <Drawer title="资产版本历史" open={historyOpen} onClose={() => setHistoryOpen(false)} size="large">
+    <Drawer title="资产版本历史与分支对比" open={historyOpen} onClose={() => { setHistoryOpen(false); setCompareVersion(undefined) }} size="large">
+      {compareVersion && historyAsset && <section className="span-diff-box" aria-label="版本对比" style={{ marginBottom: 14 }}>
+        <div className="span-diff-old"><strong>历史版本 v{compareVersion.version}（{compareVersion.title}）</strong><p>{compareVersion.content}</p></div>
+        <div className="span-diff-new"><strong>当前版本 v{historyAsset.version}（{historyAsset.title}）</strong><p>{historyAsset.content}</p></div>
+        <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+          <Button size="small" type="primary" onClick={() => void restoreVersion(compareVersion)}>恢复 v{compareVersion.version} 为新版本</Button>
+          <Button size="small" onClick={() => setCompareVersion(undefined)}>关闭对比</Button>
+        </div>
+      </section>}
       <List dataSource={history} renderItem={(version) => <List.Item><article className="asset-version">
-        <header><ClockCircleOutlined /><strong>v{version.version}</strong><span>{version.title}</span></header><p>{version.content}</p>
+        <header><ClockCircleOutlined /><strong>v{version.version}</strong><span>{version.title}</span>
+          {historyAsset && version.version !== historyAsset.version && <Button size="small" type="link"
+            onClick={() => setCompareVersion(version)}>与当前版本对比</Button>}
+        </header><p>{version.content}</p>
       </article></List.Item>} />
     </Drawer>
     <Modal title="复制到其他作品" open={Boolean(copying)} onCancel={() => setCopying(undefined)} onOk={() => void copy()}

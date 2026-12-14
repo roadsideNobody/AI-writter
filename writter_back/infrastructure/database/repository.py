@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import Integer, cast, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from typing import Any, Optional, List
 
@@ -199,6 +199,7 @@ def _add_continuity_memories(
     derived = (
         ("chapter_summary", chapter_summary),
         ("story_state", story_state),
+        ("story_state_snapshot", story_state),
         ("rolling_plan", rolling_plan),
     )
     for memory_type, content in derived:
@@ -321,6 +322,50 @@ async def _selected_rewind_index(
     return min((row.chapter_index for row in rows), default=None)
 
 
+async def _restore_story_state_snapshot(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    novel_id: uuid.UUID,
+    rewind_to: int,
+) -> None:
+    """Drop snapshots from rewound chapters and restore the latest surviving snapshot."""
+    chapter_index_col = cast(MemoryModel.meta_data["chapter_index"].astext, Integer)
+    await session.execute(
+        delete(MemoryModel).where(
+            MemoryModel.tenant_id == tenant_id,
+            MemoryModel.novel_id == novel_id,
+            MemoryModel.meta_data["type"].astext == "story_state_snapshot",
+            chapter_index_col >= rewind_to,
+        )
+    )
+    if rewind_to <= 0:
+        return
+    latest = (
+        await session.execute(
+            select(MemoryModel)
+            .where(
+                MemoryModel.tenant_id == tenant_id,
+                MemoryModel.novel_id == novel_id,
+                MemoryModel.meta_data["type"].astext == "story_state_snapshot",
+                chapter_index_col < rewind_to,
+            )
+            .order_by(chapter_index_col.desc(), MemoryModel.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if latest is None:
+        return
+    snap_idx = (latest.meta_data or {}).get("chapter_index", rewind_to - 1)
+    session.add(
+        MemoryModel(
+            tenant_id=tenant_id,
+            novel_id=novel_id,
+            content=latest.content,
+            meta_data={"type": "story_state", "chapter_index": snap_idx},
+        )
+    )
+
+
 async def _delete_chapters_from(
     session: AsyncSession,
     tenant_id: uuid.UUID,
@@ -360,6 +405,7 @@ async def _delete_chapters_from(
         rewind_to + 1,
         from_chapter=True,
     )
+    await _restore_story_state_snapshot(session, tenant_id, novel_id, rewind_to)
     return len(rows)
 
 

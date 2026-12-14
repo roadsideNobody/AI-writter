@@ -341,4 +341,27 @@ describe('conversation workbench', () => {
       expect.any(String),
     ))
   })
+
+  it('compares historical asset version side-by-side and restores it as a new version', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.assetVersions.mockResolvedValue([
+      chapterAsset,
+      { ...chapterAsset, version: 1, title: '车站重逢', content: '初版旧车站草稿。' },
+    ])
+    api.updateAsset.mockResolvedValue({ ...chapterAsset, version: 3, content: '初版旧车站草稿。' })
+
+    mount()
+
+    fireEvent.click(await screen.findByRole('button', { name: '管理资产 车站重逢' }))
+    fireEvent.click(await screen.findByText('版本历史'))
+    fireEvent.click(await screen.findByRole('button', { name: '与当前版本对比' }))
+    expect(await screen.findByLabelText('版本对比')).toBeInTheDocument()
+    expect(screen.getByText('历史版本 v1（车站重逢）')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '恢复 v1 为新版本' }))
+
+    await waitFor(() => expect(api.updateAsset).toHaveBeenCalledWith('novel-1', 'asset-1', expect.objectContaining({
+      expected_version: 2, content: '初版旧车站草稿。',
+    })))
+  })
 })
