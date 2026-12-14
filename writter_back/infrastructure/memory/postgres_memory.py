@@ -94,6 +94,13 @@ async def _historical_summaries(
             metadata if isinstance(metadata, dict) else json.loads(metadata or "{}")
         )
         summaries.append(f"第{parsed.get('chapter_index', 0) + 1}章摘要：{content}")
+    if len(summaries) > 12:
+        omitted = len(summaries) - 12
+        return [
+            *summaries[:3],
+            f"...（已折叠中间 {omitted} 章远期摘要，关键硬事实已沉淀至 S 层故事状态）...",
+            *summaries[-9:],
+        ]
     return summaries
 
 
@@ -126,14 +133,18 @@ class PostgresMemoryAdapter(MemoryService):
     def build_chapter_memory(chapter: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
         full_content = chapter.get("content", "")
         head = full_content[:800]
+        middle = ""
+        if len(full_content) > 2200:
+            mid_start = len(full_content) // 2 - 250
+            middle = f"\n...（中段摘录）...\n{full_content[mid_start:mid_start + 500]}"
         tail = (
-            f"\n...（上文结尾）...\n{full_content[-500:]}"
-            if len(full_content) > 1300
+            f"\n...（上文结尾）...\n{full_content[-700:]}"
+            if len(full_content) > 1500
             else ""
         )
         content = (
             f"第{chapter.get('chapter_index', 0) + 1}章：{chapter.get('title', '')}"
-            f"\n\n{head}{tail}"
+            f"\n\n{head}{middle}{tail}"
         )
         metadata = {
             "type": "chapter",

@@ -5,12 +5,13 @@ from dataclasses import dataclass, field
 
 from application.continuity import build_story_bible
 from application.prompts.chapter_writer_prompts import (
-    CHAPTER_WRITER_TEMPERATURE,
     build_chapter_system_prompt,
     build_first_scene_prompt,
     build_next_scene_prompt,
     build_scene_continue_prompt,
+    writer_temperature,
 )
+from config import settings
 from application.streaming import collect_streamed_text
 from application.word_budget import chapter_target_words
 from service.ports.llm_service import LLMService
@@ -146,7 +147,7 @@ def _scene_total(context, index):
 async def _extend_short_scene(
     context: SceneQueueContext, content: str, target: int
 ) -> str:
-    if len(content) >= max(600, target // 2):
+    if not settings.ALLOW_WORD_COUNT_PADDING or len(content) >= max(600, target // 2):
         return content
     prompt = build_scene_continue_prompt(
         len(content), target, content,
@@ -160,7 +161,7 @@ async def _extend_short_scene(
     prompt += goal_prompt(context.chapter_outline.get("goal_contract"))
     extra = await collect_streamed_text(
         context.llm, prompt, node="chapter_writer_node",
-        chapter_index=context.chapter_index, temperature=CHAPTER_WRITER_TEMPERATURE,
+        chapter_index=context.chapter_index, temperature=writer_temperature(),
         prefix="\n\n",
     )
     return content + extra
@@ -172,7 +173,7 @@ async def _generate_scene(context: SceneQueueContext, index: int) -> None:
         context.llm, prompt, node="chapter_writer_node",
         chapter_index=context.chapter_index,
         system_prompt=build_chapter_system_prompt(context.novel_type),
-        temperature=CHAPTER_WRITER_TEMPERATURE,
+        temperature=writer_temperature(),
         prefix="\n\n" if index else "",
     )
     content = await _extend_short_scene(context, content, target)

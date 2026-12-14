@@ -33,6 +33,11 @@ class Settings(BaseSettings):
 
     DEFAULT_LLM_PROVIDER: Literal["deepseek", "openai", "anthropic"] = "deepseek"
     DEFAULT_MODEL_NAME: str = "deepseek-chat"
+    WRITER_LLM_PROVIDER: Literal["deepseek", "openai", "anthropic"] | None = None
+    WRITER_MODEL_NAME: str | None = None
+    WRITER_TEMPERATURE: float = 0.85
+    ALLOW_WORD_COUNT_PADDING: bool = False
+    DE_AI_POLISH_ENABLED: bool = False
     OPENAI_API_KEY: str | None = None
     OPENAI_BASE_URL: str | None = None
     OPENAI_MODEL: str = "gpt-4o"
@@ -103,6 +108,8 @@ class Settings(BaseSettings):
             raise ValueError("Timeout values must be positive")
         if not 0 <= self.LLM_MAX_RETRIES <= 5:
             raise ValueError("LLM_MAX_RETRIES must be between 0 and 5")
+        if not 0.0 <= self.WRITER_TEMPERATURE <= 2.0:
+            raise ValueError("WRITER_TEMPERATURE must be between 0 and 2")
         if self.ACCESS_TOKEN_MINUTES <= 0 or self.REFRESH_TOKEN_DAYS <= 0:
             raise ValueError("Token lifetime values must be positive")
         if self.ENVIRONMENT == "production" and len(self.JWT_SECRET) < 32:

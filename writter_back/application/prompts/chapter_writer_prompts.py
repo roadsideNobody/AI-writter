@@ -365,7 +365,14 @@ def build_chapter_continue_prompt(
 
 def build_chapter_system_prompt(novel_type: str) -> str:
     """章节写作的系统提示词"""
-    return render_prompt("chapter/system.txt", novel_type=novel_type)
+    system = render_prompt("chapter/system.txt", novel_type=novel_type)
+    prose = render_prompt("chapter/prose_quality_v1.txt", include_active_rules=False)
+    return system + "\n\n" + prose
 
 
-CHAPTER_WRITER_TEMPERATURE = 0.78
+CHAPTER_WRITER_TEMPERATURE = 0.85
+
+
+def writer_temperature() -> float:
+    from config import settings
+    return float(settings.WRITER_TEMPERATURE)

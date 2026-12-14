@@ -2,7 +2,7 @@
 
 import json
 
-from application.continuity import build_budgeted_context, build_story_bible
+from application.continuity import build_budgeted_context, build_story_bible, due_foreshadowing_block
 from application.prompts.genre_strategy import genre_strategy_block
 from application.prompts.outline_prompts import volume_for_chapter
 from application.prompts.reader_contract import reader_contract_outline_rules
@@ -68,6 +68,24 @@ def _planning_contract(schema_version: int) -> tuple[str, str]:
     return rule, field
 
 
+def _append_outline_addons(
+    prompt: str,
+    total_outline: dict,
+    chapter_index: int,
+    memory_context: str,
+    character_identities: list[dict],
+) -> str:
+    if total_outline.get("author_config", {}).get("author_mode") == "autonomous_v1":
+        prompt += "\n" + render_prompt(
+            "chapter/character_identities_v1.txt", include_active_rules=False,
+            character_identity_catalog=_compact_json(character_identities),
+        )
+    if total_outline.get("reader_quality_version") == 1 and chapter_index <= 3:
+        prompt += "\n" + entry_rules(chapter_index)
+    due = due_foreshadowing_block(memory_context, chapter_index)
+    return f"{prompt}\n\n{due}" if due else prompt
+
+
 def build_chapter_outline_prompt(
     chapter_index: int,
     novel_type: str,
@@ -110,14 +128,15 @@ def build_chapter_outline_prompt(
         execution_contract_field=contract_field,
         reader_contract_requirements=reader_contract_outline_rules(chapter_index),
     )
-    if total_outline.get("author_config", {}).get("author_mode") == "autonomous_v1":
-        prompt += "\n" + render_prompt(
-            "chapter/character_identities_v1.txt", include_active_rules=False,
-            character_identity_catalog=_compact_json(values["character_identities"]),
-        )
-    if total_outline.get("reader_quality_version") == 1 and chapter_index <= 3:
-        prompt += "\n" + entry_rules(chapter_index)
-    return prompt
+    return _append_outline_addons(
+        prompt, total_outline, chapter_index, memory_context, values["character_identities"]
+    )
+
+
+
+
+
+
 
 
 CHAPTER_OUTLINE_SCHEMA = {

@@ -35,4 +35,5 @@ $chapter_content
   "updated_through_chapter": $chapter_number
 }
 recent_narrative_patterns 合并旧记录与本章实际表现，只保留最近 5 章；不得从细纲复制正文未体现的模式。
+控制状态体积避免膨胀：sequence_notes 只保留最近 4 条关键节点（每条不超过 40 字）；immutable_facts 合并去重且保留最重要的不超过 12 条；每条未回收 foreshadowing 尽量填写具体整数 target_chapter（预计几章内回收），已在本章回收的标记为 resolved；locations 与 characters.inventory 必须精确反映本章最后定格时每个角色的唯一位置与随身武器/关键道具。
 只输出 JSON，不要 Markdown。

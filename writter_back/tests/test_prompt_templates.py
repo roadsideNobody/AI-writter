@@ -9,6 +9,7 @@ import pytest
 from application.prompts.chapter_outline_prompts import build_chapter_outline_prompt
 from application.prompts.chapter_writer_prompts import (
     build_chapter_continue_prompt,
+    build_chapter_system_prompt,
     build_chapter_writer_prompt,
     build_first_scene_prompt,
     build_next_scene_prompt,
@@ -295,3 +296,12 @@ def test_prompt_compaction_preserves_complete_character_sections() -> None:
     ]
     assert all(active in prompt for prompt in prompts)
     assert all(index in prompt for prompt in prompts)
+
+
+def test_prose_quality_template_is_complete_and_injected() -> None:
+    content = load_prompt_template("chapter/prose_quality_v1.txt").strip()
+    assert len(content) >= 120
+    assert content.endswith(("。", "！", "？", "）"))
+    system_prompt = build_chapter_system_prompt("suspense")
+    assert "中文表达与因果衔接" in system_prompt
+    assert "禁止用重复微动作和流程报账凑字数" in system_prompt

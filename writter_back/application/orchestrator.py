@@ -184,6 +184,7 @@ class NovelOrchestrator(AgentOrchestrator):
         self._workflow: Any = None
         self._checkpointer: Any = None
         self._llm_instance: Any = None
+        self._writer_llm_instance: Any = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._auto_mode: dict[str, bool] = {}
@@ -203,9 +204,9 @@ class NovelOrchestrator(AgentOrchestrator):
             return False
         return age.total_seconds() > TASK_REGISTRATION_GRACE_SECONDS
 
-    def _build_llm_instance(self) -> Any:
-        provider = self.llm_config.get("provider", "deepseek")
-        model = self.llm_config.get("model", "deepseek-chat")
+    def _build_llm_instance(self, provider: str | None = None, model: str | None = None) -> Any:
+        provider = provider or self.llm_config.get("provider", "deepseek")
+        model = model or self.llm_config.get("model", "deepseek-chat")
         timeout = float(self.llm_config.get("timeout", settings.LLM_TIMEOUT_SECONDS))
         max_retries = int(
             self.llm_config.get("max_retries", settings.LLM_MAX_RETRIES)
@@ -236,6 +237,17 @@ class NovelOrchestrator(AgentOrchestrator):
         if self._llm_instance is None:
             self._llm_instance = self._build_llm_instance()
         return self._llm_instance
+
+    def _get_writer_llm_instance(self) -> Any:
+        writer_provider = self.llm_config.get("writer_provider") or settings.WRITER_LLM_PROVIDER
+        writer_model = self.llm_config.get("writer_model") or settings.WRITER_MODEL_NAME
+        if not writer_provider and not writer_model:
+            return self._get_llm_instance()
+        if self._writer_llm_instance is None:
+            self._writer_llm_instance = self._build_llm_instance(
+                provider=writer_provider, model=writer_model
+            )
+        return self._writer_llm_instance
 
     async def _ensure_workflow(self) -> None:
         if self._workflow is not None:
@@ -274,6 +286,7 @@ class NovelOrchestrator(AgentOrchestrator):
     ) -> dict[str, Any]:
         internal_thread_id = self.execution_key(context, thread_id)
         llm = self._get_llm_instance() if include_llm else self._llm_instance
+        writer_llm = self._get_writer_llm_instance() if include_llm else self._writer_llm_instance
         from infrastructure.database.creative_repository import PostgresCreativeRepository
         from infrastructure.database.author_repository import PostgresAuthorRepository
         from application.creative.style_service import CreativeStyleService
@@ -288,6 +301,7 @@ class NovelOrchestrator(AgentOrchestrator):
                 "tenant_id": str(context.tenant_id),
                 "tenant_context": context,
                 "auto_mode": self._auto_mode.get(internal_thread_id, False),
+                "max_reflection_loops": settings.MAX_REFLECTION_LOOPS,
                 "workflow_review_v3_enabled": settings.WORKFLOW_REVIEW_V3_ENABLED,
                 "feature_policy": feature_policy,
                 "novel_planning_v1_enabled": feature_policy.novel_planning_v1_enabled(
@@ -303,7 +317,11 @@ class NovelOrchestrator(AgentOrchestrator):
                 "story_fact_repository": PostgresStoryFactRepository(self.repository.async_session)
                 if isinstance(self.repository, PostgresNovelRepository) else None,
                 "quota_service": self.quota_service,
-                "llm_config": {**self.llm_config, "llm_instance": llm},
+                "llm_config": {
+                    **self.llm_config,
+                    "llm_instance": llm,
+                    "writer_llm_instance": writer_llm or llm,
+                },
             }
         }
 

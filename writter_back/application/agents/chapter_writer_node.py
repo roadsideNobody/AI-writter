@@ -12,11 +12,12 @@ from application.feature_policy import require_planning_v1
 from application.fact_workflow import attach_fact_input, bind_chapter_fact_input
 from application.fact_gate_workflow import check_fact_artifact
 from application.prompts.chapter_writer_prompts import (
-    CHAPTER_WRITER_TEMPERATURE,
     build_chapter_continue_prompt,
     build_chapter_system_prompt,
     build_chapter_writer_prompt,
+    writer_temperature,
 )
+from config import settings
 from application.scene_queue import (
     SceneQueueContext,
     build_previous_scene_digest,
@@ -66,7 +67,7 @@ async def _final_word_check(
     prompt = build_chapter_continue_prompt(len(content), content, outline)
     extra = await collect_streamed_text(
         llm, prompt, node="chapter_writer_node", chapter_index=chapter_index,
-        system_prompt=system_prompt, temperature=CHAPTER_WRITER_TEMPERATURE,
+        system_prompt=system_prompt, temperature=writer_temperature(),
         prefix="\n\n",
     )
     return content + extra
@@ -138,7 +139,7 @@ async def _conservative_generate(context: ChapterDraftContext, llm: LLMService) 
     return await collect_streamed_text(
         llm, prompt, node="chapter_writer_node", chapter_index=context.chapter_index,
         system_prompt=build_chapter_system_prompt(context.novel_type),
-        temperature=CHAPTER_WRITER_TEMPERATURE,
+        temperature=writer_temperature(),
     )
 
 
@@ -185,7 +186,8 @@ async def chapter_writer_node(
 
     contract = current_goal_contract(state)
     config, fact_update = await bind_chapter_fact_input(state, config)
-    llm = config["configurable"].get("llm_config", {}).get("llm_instance")
+    llm_cfg = config["configurable"].get("llm_config", {})
+    llm = llm_cfg.get("writer_llm_instance") or llm_cfg.get("llm_instance")
     if not llm:
         raise RuntimeError("章节正文生成失败：LLM 不可用")
     emit_workflow_event(
@@ -203,8 +205,11 @@ async def chapter_writer_node(
     context = _draft_context(state, previous_tail)
     content, ledger = await _generate_draft(context, llm)
     system_prompt = build_chapter_system_prompt(context.novel_type)
-    if not contract:
+    if not contract and settings.ALLOW_WORD_COUNT_PADDING:
         content = await _final_word_check(content, llm, system_prompt, index, context.outline)
+    if settings.DE_AI_POLISH_ENABLED:
+        from application.prose_polish import polish_chapter_prose
+        content = await polish_chapter_prose(llm, content, context.novel_type)
     logger.info("【章节写作节点】完成 | 第%s章, %s字", index + 1, len(content))
     command = attach_fact_input(_draft_command(content, ledger), fact_update)
     return await check_fact_artifact(state, config, content, "body", command)
