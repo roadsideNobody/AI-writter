@@ -5,7 +5,7 @@ import {
   SaveOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons'
-import { Alert, App, Button, Drawer, Input, Space, Tag, Tooltip } from 'antd'
+import { Alert, App, Button, Drawer, Input, Space, Spin, Tag, Tooltip } from 'antd'
 import { useCallback, useEffect, useMemo, useState, type SyntheticEvent } from 'react'
 import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
 import type { SpanPatchMode, SpanPatchResponse, WorkbenchAsset } from '@/types/workbench'
@@ -212,6 +212,12 @@ function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }:
         <Button size="small" type="primary" loading={patching} disabled={patching || !hasSelection}
           onClick={() => void runPatch('custom')}>改写选中段</Button>
       </div>
+      {patching && (
+        <div className="wizard-running-bar" role="status">
+          <Spin size="small" />
+          <span>AI 正在生成改写建议，完成后将在下方显示红/绿对比…</span>
+        </div>
+      )}
     </section>
 
     {patchResult && <section className="span-diff-box" aria-label="局部改写对比">

@@ -88,6 +88,12 @@ function reviewLabel(asset: WorkbenchAsset): string {
   return asset.review ? '已审阅' : '未审阅'
 }
 
+function formatScore(score: unknown): string | undefined {
+  if (typeof score !== 'number' || Number.isNaN(score)) return undefined
+  if (score > 0 && score <= 1) return String(Math.round(score * 100))
+  return String(Math.round(score * 10) / 10)
+}
+
 function defaultAcceptance(asset?: WorkbenchAsset): AdoptionAcceptance {
   if (!asset?.review) return 'unreviewed'
   const gate = asset.review.gate
@@ -252,7 +258,7 @@ function ReviewDrawer({ asset, onClose, onRepairIssue }: {
   return <Drawer title="章节审阅结果" open={Boolean(asset)} onClose={onClose} size="large">
     {review ? <div className="asset-review-result">
       <header><div><span>审阅结论</span><strong>{decision}</strong></div>
-        <div><span>质量分</span><strong>{review.gate.score ?? '—'}</strong></div>
+        <div><span>质量分</span><strong>{formatScore(review.gate.score) ?? '—'}</strong></div>
         <div><span>资产版本</span><strong>v{review.asset_version}</strong></div></header>
       <section><h3>审阅问题</h3>{review.issues.length ? review.issues.map((issue, index) => <article key={index}>
         <div><Tag color={issue.severity === 'high' ? 'error' : issue.severity === 'medium' ? 'warning' : 'default'}>{issue.severity || 'issue'}</Tag>
@@ -427,7 +433,7 @@ export function AssetWorkspace({
         <div className="asset-list" aria-live="polite">
           {filteredAssets.length ? filteredAssets.map((asset) => {
             const isActiveCanvas = activeCanvasAssetId === asset.id
-            const reviewScore = asset.review?.gate?.score
+            const reviewScore = formatScore(asset.review?.gate?.score)
             return <article className={`asset-row${isActiveCanvas ? ' canvas-active' : ''}`} key={asset.id}>
               <Checkbox aria-label={`引用资产 ${asset.title}`} checked={selectedSet.has(asset.id)}
                 onChange={(event) => toggle(asset.id, event.target.checked)} />
@@ -444,7 +450,7 @@ export function AssetWorkspace({
               {asset.kind === 'chapter' && <div className="asset-chapter-actions">
                 <Button size="small" type={isActiveCanvas ? 'primary' : 'default'} ghost={isActiveCanvas}
                   aria-label="稿纸精修" icon={<ThunderboltOutlined />} onClick={() => handleOpenCanvas(asset)}>
-                  {isActiveCanvas ? '精修中' : '稿纸精修'}
+                  {isActiveCanvas ? '已打开稿纸' : '稿纸精修'}
                 </Button>
                 {asset.review && <Button size="small" aria-label="查看审阅结果" onClick={() => setReviewDetails(asset)}>审阅结果</Button>}
                 <Button size="small" aria-label="审阅章节草稿" loading={reviewingId === asset.id} disabled={Boolean(reviewingId)}
