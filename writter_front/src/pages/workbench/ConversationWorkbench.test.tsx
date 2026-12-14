@@ -561,4 +561,24 @@ describe('conversation workbench', () => {
     fireEvent.click(screen.getByRole('button', { name: /测试主模型连通性/ }))
     expect(await screen.findByText(/连通成功 · deepseek-chat · 延迟 420ms/)).toBeInTheDocument()
   })
+
+  it('shows starter cards and auto-creates a default conversation on brand-new novels with zero conversations', async () => {
+    api.overview.mockResolvedValue({ ...overview(), conversations: [], chapters: [] })
+    api.createConversation.mockResolvedValue(conversation)
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.createMessage.mockResolvedValue({ ...completedJob, id: 'job-first', intent: 'setting', status: 'queued', content: '' })
+    api.streamJob.mockResolvedValue({ ...completedJob, id: 'job-first', intent: 'setting', status: 'completed', content: '主角：陈砚' })
+
+    mount()
+
+    expect(await screen.findByText('立核心设定与人物卡')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('立核心设定与人物卡'))
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(api.createConversation).toHaveBeenCalledWith('novel-1', { title: '创作主线' }))
+    await waitFor(() => expect(api.createMessage).toHaveBeenCalledWith(
+      'novel-1', conversation.id,
+      expect.objectContaining({ intent: 'setting' }),
+      expect.any(String),
+    ))
+  })
 })

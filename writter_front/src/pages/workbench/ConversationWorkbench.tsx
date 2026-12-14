@@ -27,7 +27,6 @@ import {
   App,
   Button,
   Drawer,
-  Empty,
   Input,
   Result,
   Segmented,
@@ -553,22 +552,35 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     try { await workbenchApi.renameConversation(novelId, id, title); await loadOverview() }
     catch (error) { message.error(workbenchErrorMessage(error)) }
   }
+  const ensureConversation = async (): Promise<string | undefined> => {
+    if (activeConversationId) return activeConversationId
+    try {
+      const created = await workbenchApi.createConversation(novelId, { title: '创作主线' })
+      await loadOverview()
+      setActiveConversationId(created.id)
+      return created.id
+    } catch (error) {
+      message.error(workbenchErrorMessage(error))
+      return undefined
+    }
+  }
   const send = async (text: string, intent: WorkbenchIntent, targetChapterId?: string) => {
-    if (!activeConversationId) return false
+    const convId = await ensureConversation()
+    if (!convId) return false
     const chapter = overview?.chapters.find((item) => item.id === targetChapterId)
     const temp: WorkbenchMessage = {
-      id: `local-${createIdempotencyKey()}`, conversation_id: activeConversationId, role: 'user', content: text,
+      id: `local-${createIdempotencyKey()}`, conversation_id: convId, role: 'user', content: text,
       status: 'persisting', intent, sources: [], job_id: null, created_at: new Date().toISOString(),
     }
     setMessages((current) => [...current, temp])
     try {
-      const job = await workbenchApi.createMessage(novelId, activeConversationId, {
+      const job = await workbenchApi.createMessage(novelId, convId, {
         text, intent, reference_ids: selectedAssetIds,
         ...(chapter ? { chapter_index: chapter.chapter_index, target_chapter_id: chapter.id } : {}),
       }, createIdempotencyKey())
       setJobs((current) => ({ ...current, [job.id]: job }))
-      await loadConversation(activeConversationId)
-      watchJob(job, `${tenantId || ''}:${novelId}:${activeConversationId}`)
+      await loadConversation(convId)
+      watchJob(job, `${tenantId || ''}:${novelId}:${convId}`)
       return true
     } catch (error) {
       setMessages((current) => current.filter((item) => item.id !== temp.id))
@@ -827,7 +839,6 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
             size="small"
             icon={<ThunderboltOutlined />}
             loading={beatsPlanning}
-            disabled={!activeConversationId}
             onClick={() => openWizardWithGuidance('')}
           >
             {beatsPlanning
@@ -893,7 +904,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               activeChapterId={activeChapter?.id}
               nextChapterNumber={nextChapterNumber}
               loading={overviewLoading}
-              disabledWrite={!activeConversationId}
+              disabledWrite={false}
               beatsPlanning={beatsPlanning}
               beatsElapsed={beatsElapsed}
               hasPendingBeats={Boolean(beatsPlan && beatsPlan.chapter_number === nextChapterNumber)}
@@ -924,7 +935,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
             )}
             {streamError && <Alert closable type="warning" showIcon title={streamError} onClose={() => setStreamError('')} />}
             <div className="message-list" aria-live="polite">
-              {conversationLoading ? <Skeleton active paragraph={{ rows: 8 }} /> : !activeConversationId ? <Empty description="新建一个会话开始创作" />
+              {conversationLoading ? <Skeleton active paragraph={{ rows: 8 }} />
                 : messages.length || pendingJobs.length ? <>
                   {messages.map((item) => <MessageCard key={item.id} message={item} job={jobsByMessage[item.id]}
                     nextChapterNumber={nextChapterNumber} publishingId={publishingId}
@@ -961,7 +972,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
                 <Button size="small" icon={<RedoOutlined />} onClick={() => void retry(job)}>重试任务</Button></div>)}
             <ConversationComposer
               key={composerPreset?.id ?? 0}
-              disabled={!activeConversationId}
+              disabled={false}
               selectedAssets={selectedAssets}
               chapters={overview.chapters}
               activeChapterId={activeChapter?.id}
@@ -1029,7 +1040,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
         planning={beatsPlanning}
         elapsedSec={beatsElapsed}
         open={wizardOpen}
-        disabled={!activeConversationId}
+        disabled={false}
         onClose={() => setWizardOpen(false)}
         onGuidanceChange={setWizardGuidance}
         onPhaseChange={(phase) => void updateStoryPhase(phase)}

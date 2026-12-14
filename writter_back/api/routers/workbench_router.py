@@ -68,12 +68,16 @@ async def overview(novel_id: UUID, context=Depends(get_tenant_context), service=
     value = await service.novels.find_by_id_with_chapters(tenant, novel)
     await service.repository.ensure_index(tenant, novel)
     story_phase, target_chapters, _ = _novel_phase_meta(value)
+    conversations = await service.repository.conversations(tenant, novel)
+    if not conversations:
+        created = await service.repository.create_conversation(tenant, novel, "创作主线")
+        conversations = [created]
     return {
         "novel": {
             "id": novel, "title": value.title, "novel_type": value.novel_type,
             "story_phase": story_phase, "target_chapters": target_chapters,
         },
-        "conversations": await service.repository.conversations(tenant, novel),
+        "conversations": conversations,
         "assets": await service.repository.assets(tenant, novel),
         "chapters": [{"id": str(row.id), "title": row.title, "chapter_index": row.chapter_index, "version": row.version,
                       "status": row.status, "content": row.content, "word_count": row.word_count} for row in value.chapters],
