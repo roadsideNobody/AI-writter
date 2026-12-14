@@ -46,6 +46,7 @@ import { AppShell } from '@/components/AppShell'
 import { useAuthStore } from '@/stores/authStore'
 import type { ChapterSummary } from '@/types/novel'
 import type {
+  StoryPhase,
   WorkbenchAsset,
   WorkbenchIntent,
   WorkbenchJob,
@@ -428,6 +429,8 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const [wizardGuidance, setWizardGuidance] = useState<{ key: number; text: string }>({ key: 0, text: '' })
   const [canvasAssetId, setCanvasAssetId] = useState<string>()
   const [publishingId, setPublishingId] = useState<string>()
+  const [phaseUpdating, setPhaseUpdating] = useState(false)
+  const [phaseBannerDismissed, setPhaseBannerDismissed] = useState(false)
   const [mobilePane, setMobilePane] = useState<'sessions' | 'chat' | 'assets'>('chat')
   const [streamError, setStreamError] = useState('')
   const [layout, setLayout] = useState<WorkbenchLayoutPrefs>(() => readLayoutPrefs())
@@ -632,6 +635,25 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     setWizardOpen(true)
   }
 
+  const updateStoryPhase = async (nextPhase: StoryPhase, extraChapters = 0) => {
+    setPhaseUpdating(true)
+    try {
+      const currentTarget = overview?.novel.target_chapters || 0
+      const target_chapters = extraChapters > 0 ? Math.max(overview?.chapters.length || 0, currentTarget) + extraChapters : undefined
+      const updated = await workbenchApi.updateStoryPhase(novelId, { story_phase: nextPhase, target_chapters })
+      setOverview((prev) => prev ? {
+        ...prev,
+        novel: { ...prev.novel, story_phase: updated.story_phase, target_chapters: updated.target_chapters },
+      } : prev)
+      const label = nextPhase === 'finale' ? '大结局' : nextPhase === 'converging' ? '收网期' : '连载推进'
+      message.success(extraChapters > 0 ? `已将目标总章数扩充至 ${updated.target_chapters} 章` : `创作阶段已切换为「${label}」`)
+    } catch (error) {
+      message.error(workbenchErrorMessage(error))
+    } finally {
+      setPhaseUpdating(false)
+    }
+  }
+
   const jobsByMessage = useMemo(() => Object.fromEntries(Object.values(jobs).map((job) => [job.message_id, job])), [jobs])
   const pendingJobs = Object.values(jobs).filter((job) => !messages.some((item) => item.id === job.message_id))
   const selectedAssets = useMemo(
@@ -648,6 +670,12 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   )
 
   const hasSplitPane = Boolean(canvasAsset || activeChapter)
+  const storyPhase: StoryPhase = overview?.novel.story_phase || 'expanding'
+  const targetChapters = overview?.novel.target_chapters || 0
+  const nearEnding = Boolean(
+    !phaseBannerDismissed && targetChapters > 0 && storyPhase === 'expanding'
+    && (overview?.chapters.length || 0) >= Math.floor(targetChapters * 0.8),
+  )
   const showLeft = !focusMode && layout.leftOpen
   const showRight = !focusMode && layout.rightOpen
 
@@ -684,7 +712,20 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
             <span>{overview.novel.novel_type}</span>
             <h1>{overview.novel.title || '未命名作品'}</h1>
           </div>
-          <Tag>{overview.chapters.length} 章</Tag>
+          <Tag>{overview.chapters.length}{targetChapters > 0 ? ` / ${targetChapters}` : ''} 章</Tag>
+          <Select
+            size="small"
+            aria-label="创作阶段"
+            className="phase-select"
+            loading={phaseUpdating}
+            value={storyPhase}
+            onChange={(value) => void updateStoryPhase(value as StoryPhase)}
+            options={[
+              { value: 'expanding', label: '连载中' },
+              { value: 'converging', label: '收网期' },
+              { value: 'finale', label: '大结局' },
+            ]}
+          />
         </div>
         <div className="workbench-header-right">
           <Button type="primary" size="small" icon={<ThunderboltOutlined />} disabled={!activeConversationId}
@@ -759,6 +800,16 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
 
         <div className={`workbench-stage${hasSplitPane ? ' has-canvas' : ''} ${mobilePane === 'chat' ? 'mobile-active' : ''}`}>
           <section className="workbench-chat" aria-label="对话编辑区">
+            {nearEnding && (
+              <div className="phase-nudge-bar" role="status">
+                <span>已写 {overview.chapters.length} / {targetChapters} 章，接近预设结局：</span>
+                <Space size={6}>
+                  <Button size="small" type="primary" ghost loading={phaseUpdating} onClick={() => void updateStoryPhase('converging')}>切入收网期</Button>
+                  <Button size="small" loading={phaseUpdating} onClick={() => void updateStoryPhase('expanding', 20)}>再扩写 20 章</Button>
+                  <Button size="small" type="text" onClick={() => setPhaseBannerDismissed(true)}>暂不切换</Button>
+                </Space>
+              </div>
+            )}
             {streamError && <Alert closable type="warning" showIcon title={streamError} onClose={() => setStreamError('')} />}
             <div className="message-list" aria-live="polite">
               {conversationLoading ? <Skeleton active paragraph={{ rows: 8 }} /> : !activeConversationId ? <Empty description="新建一个会话开始创作" />
@@ -847,14 +898,16 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
       </div>
 
       <ChapterWizardDrawer
-        key={wizardGuidance.key}
+        key={`${wizardGuidance.key}:${storyPhase}`}
         novelId={novelId}
         nextChapterNumber={nextChapterNumber}
         referenceIds={selectedAssetIds}
         initialGuidance={wizardGuidance.text}
+        storyPhase={storyPhase}
         open={wizardOpen}
         disabled={!activeConversationId}
         onClose={() => setWizardOpen(false)}
+        onPhaseChange={(phase) => void updateStoryPhase(phase)}
         onGenerate={(compiledPrompt) => send(compiledPrompt, 'write')}
       />
     </main>

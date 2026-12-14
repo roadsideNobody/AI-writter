@@ -3,6 +3,7 @@ import type { ChapterSummary } from './novel'
 export type WorkbenchAssetKind = 'idea' | 'world' | 'character' | 'outline' | 'chapter' | 'reference'
 export type WorkbenchIntent = 'discuss' | 'setting' | 'outline' | 'write' | 'continue' | 'rewrite' | 'review'
 export type AdoptionAcceptance = 'reviewed' | 'with_issues' | 'unreviewed'
+export type StoryPhase = 'expanding' | 'converging' | 'finale'
 
 export interface WorkbenchConversation {
   id: string
@@ -95,7 +96,7 @@ export interface WorkbenchAsset {
 }
 
 export interface WorkbenchOverview {
-  novel: { id: string; title?: string; novel_type: string }
+  novel: { id: string; title?: string; novel_type: string; story_phase?: StoryPhase; target_chapters?: number }
   conversations: WorkbenchConversation[]
   assets: WorkbenchAsset[]
   chapters: ChapterSummary[]
@@ -177,6 +178,9 @@ export interface SpanPatchResponse {
 
 export interface StoryLedgerResponse {
   chapter_count: number
+  target_chapters?: number
+  story_phase?: StoryPhase
+  near_ending?: boolean
   updated_through_chapter: number
   timeline: { current_time?: string; elapsed?: string; sequence_notes?: string[] }
   locations: Array<{ character?: string; location?: string; since_chapter?: number }>
@@ -185,10 +189,15 @@ export interface StoryLedgerResponse {
     physical_state?: string
     emotional_state?: string
     goal?: string
+    arc_stage?: string
+    core_belief?: string
+    last_shift_chapter?: number
+    stagnant_chapters?: number
+    arc_stagnant?: boolean
     knowledge?: string[]
     unknown_to_character?: string[]
     inventory?: string[]
-    relationships?: string[]
+    relationships?: string[] | Record<string, string>
   }>
   open_conflicts: Array<{ id?: string; description?: string; introduced_chapter?: number; status?: string }>
   foreshadowing: Array<{
@@ -196,8 +205,16 @@ export interface StoryLedgerResponse {
     description?: string
     introduced_chapter?: number
     target_chapter?: number | null
+    priority?: 'major' | 'minor'
     status?: string
     due_soon?: boolean
+  }>
+  recent_narrative_patterns?: Array<{
+    chapter_number?: number
+    opening_type?: string
+    conflict_method?: string
+    resolution_method?: string
+    ending_mode?: string
   }>
   revealed_secrets: string[]
   unrevealed_secrets: string[]
@@ -214,6 +231,7 @@ export interface ChapterBeatCard {
 
 export interface NextChapterBeatsResponse {
   chapter_number: number
+  story_phase?: StoryPhase
   title: string
   chapter_goal: string
   beats: ChapterBeatCard[]

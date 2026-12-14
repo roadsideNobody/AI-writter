@@ -14,6 +14,10 @@ from application.continuity import (
     compact_story_bible,
     compact_text,
 )
+from application.narrative_guards import (
+    character_arc_guidance_block,
+    recent_tropes_guard_block,
+)
 from application.prompts.genre_strategy import genre_strategy_block
 from application.prompts.reader_contract import build_reader_contract_prompt
 from application.prompts.template_loader import render_prompt
@@ -165,6 +169,15 @@ def _writing_principles(chapter_outline: dict | None = None) -> str:
 #  场景队列生成：逐个场景生成
 # ─────────────────────────────────────────────
 
+def _first_scene_memory_context(memory_context: str, chapter_num: int) -> str:
+    parts = [
+        build_budgeted_context(memory_context, max_chars=3800),
+        character_arc_guidance_block(memory_context, chapter_num),
+        recent_tropes_guard_block(memory_context),
+    ]
+    return "\n\n".join(part for part in parts if part)
+
+
 def build_first_scene_prompt(
     scene: dict,
     chapter_outline: dict,
@@ -183,7 +196,7 @@ def build_first_scene_prompt(
 ) -> str:
     """生成章节第一个场景的提示词——全量上下文"""
     scene_block = _build_scene_block(1, scene)
-    ctx = build_budgeted_context(memory_context, max_chars=3800)
+    ctx = _first_scene_memory_context(memory_context, chapter_num)
     contract = _build_contract_block(chapter_outline, scene)
     callback_str = logic_hooks.get("callback", "无")
     setup_str = logic_hooks.get("setup", "无")

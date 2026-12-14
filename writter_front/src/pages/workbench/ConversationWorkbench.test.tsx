@@ -11,7 +11,8 @@ const { api, novelApi } = vi.hoisted(() => ({
     overview: vi.fn(), createConversation: vi.fn(), conversation: vi.fn(), renameConversation: vi.fn(),
     createMessage: vi.fn(), job: vi.fn(), stopJob: vi.fn(), retryJob: vi.fn(), streamJob: vi.fn(),
     createAsset: vi.fn(), updateAsset: vi.fn(), assetVersions: vi.fn(), copyAsset: vi.fn(),
-    reviewAsset: vi.fn(), adoptAsset: vi.fn(), patchAssetSpan: vi.fn(), storyLedger: vi.fn(), planNextChapterBeats: vi.fn(), search: vi.fn(), reindex: vi.fn(),
+    reviewAsset: vi.fn(), adoptAsset: vi.fn(), patchAssetSpan: vi.fn(), storyLedger: vi.fn(),
+    updateStoryPhase: vi.fn(), updateForeshadowing: vi.fn(), planNextChapterBeats: vi.fn(), search: vi.fn(), reindex: vi.fn(),
   },
   novelApi: { list: vi.fn(), chapter: vi.fn(), updateChapter: vi.fn(), exportManuscript: vi.fn() },
 }))
@@ -444,5 +445,68 @@ describe('conversation workbench', () => {
     await waitFor(() => expect(api.adoptAsset).toHaveBeenCalledWith('novel-1', 'asset-new', {
       expected_version: 1, acceptance: 'unreviewed', chapter_index: 1,
     }))
+  })
+
+  it('supports story-phase switching, near-ending nudge, foreshadowing ignore/selection, and arc stagnation display', async () => {
+    const baseOverview = overview()
+    api.overview.mockResolvedValue({
+      ...baseOverview,
+      novel: { ...baseOverview.novel, story_phase: 'expanding', target_chapters: 1 },
+    })
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.updateStoryPhase.mockResolvedValue({ story_phase: 'converging', target_chapters: 1 })
+    const ledgerPayload = {
+      chapter_count: 1, target_chapters: 1, story_phase: 'expanding', near_ending: true,
+      updated_through_chapter: 4, timeline: { current_time: '暴雨夜' }, locations: [],
+      characters: [{
+        name: '汤寒光', arc_stage: '被动守势', core_belief: '绝不报警',
+        last_shift_chapter: 1, stagnant_chapters: 4, arc_stagnant: true,
+      }],
+      open_conflicts: [],
+      foreshadowing: [{
+        id: 'fs-1', description: '失物盒里的备用钥匙', introduced_chapter: 1, target_chapter: 2,
+        priority: 'major', status: 'open', due_soon: true,
+      }],
+      recent_narrative_patterns: [{
+        chapter_number: 4, opening_type: '停电切入', conflict_method: '假证件试探', resolution_method: '报错颜色', ending_mode: '门外脚步声',
+      }],
+      revealed_secrets: [], unrevealed_secrets: [],
+    }
+    api.storyLedger.mockResolvedValue(ledgerPayload)
+    api.updateForeshadowing.mockResolvedValue({
+      ...ledgerPayload,
+      foreshadowing: [{ ...ledgerPayload.foreshadowing[0], status: 'ignored', due_soon: false }],
+    })
+    api.planNextChapterBeats.mockResolvedValue({
+      chapter_number: 2, story_phase: 'converging', title: '收网前夜', chapter_goal: '解开钥匙去向',
+      beats: [{ location: '后巷', characters: '汤寒光', opponent_move: '封堵出口', protagonist_action: '亮出钥匙', dialogue_focus: '摊牌', outcome: '逼出真名' }],
+      exit_hook: '雨停了，旧锁开了。', due_foreshadowing: [],
+    })
+
+    mount()
+
+    // Near-ending nudge allows 1-click switch into converging phase
+    fireEvent.click(await screen.findByRole('button', { name: '切入收网期' }))
+    await waitFor(() => expect(api.updateStoryPhase).toHaveBeenCalledWith('novel-1', {
+      story_phase: 'converging', target_chapters: undefined,
+    }))
+
+    // Story ledger shows dynamic arc stagnation + trope fingerprint + ignore foreshadowing
+    fireEvent.click(screen.getByText('故事账本'))
+    expect(await screen.findByText('弧光停滞 4 章')).toBeInTheDocument()
+    expect(screen.getByText(/停电切入/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '留白伏笔 fs-1' }))
+    await waitFor(() => expect(api.updateForeshadowing).toHaveBeenCalledWith('novel-1', 'fs-1', { status: 'ignored' }))
+    expect(await screen.findByText('已留白')).toBeInTheDocument()
+
+    // Wizard passes selected foreshadowing IDs and active story_phase to backend
+    api.storyLedger.mockResolvedValue(ledgerPayload)
+    fireEvent.click(screen.getByRole('button', { name: /写下一章/ }))
+    expect(await screen.findByLabelText('本章计划回收伏笔')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /生成第 2 章场景节拍卡/ }))
+    await waitFor(() => expect(api.planNextChapterBeats).toHaveBeenCalledWith('novel-1', expect.objectContaining({
+      selected_foreshadowing_ids: ['fs-1'],
+      story_phase: 'converging',
+    })))
   })
 })

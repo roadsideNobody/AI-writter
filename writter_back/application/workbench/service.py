@@ -7,10 +7,16 @@ import time
 from uuid import uuid5, NAMESPACE_URL
 
 from application.continuity import build_story_bible, build_budgeted_context, due_foreshadowing_block
+from application.narrative_guards import (
+    character_arc_guidance_block,
+    recent_tropes_guard_block,
+    story_phase_guidance_block,
+)
 from application.workbench.beats import character_alias_groups, generate_next_chapter_beats
 from application.workbench.contracts import WorkbenchConflict
 from application.workbench.retrieval import assemble_context, expand_query_with_aliases
 from infrastructure.database.workbench_repository import ACTIVE_KINDS, TERMINAL, digest, validate_adoption_review
+from service.value_objects.progress import Progress
 
 logger = logging.getLogger(__name__)
 MAX_REPLY_CHARS = 100000
@@ -97,10 +103,52 @@ def _is_due_soon(item: dict, next_chapter: int) -> bool:
     return isinstance(target, int) and target - next_chapter <= 2
 
 
-def _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index):
+def _novel_phase_meta(novel) -> tuple[str, int, object]:
+    progress = getattr(novel, "progress", None)
+    outline = getattr(novel, "total_outline", None)
+    phase = getattr(progress, "story_phase", None) or "expanding"
+    if phase not in ("expanding", "converging", "finale"):
+        phase = "expanding"
+    target = int(getattr(progress, "total_chapters", 0) or getattr(outline, "total_chapters", 0) or 0)
+    main_plot = getattr(outline, "main_plot", None) if outline else None
+    contract = main_plot.get("ending_contract") if isinstance(main_plot, dict) else None
+    return phase, target, contract
+
+
+def _enrich_characters(characters: list, next_chapter: int) -> list[dict]:
+    enriched = []
+    for item in characters:
+        if not isinstance(item, dict):
+            continue
+        last_shift = item.get("last_shift_chapter")
+        stagnant = next_chapter - last_shift if isinstance(last_shift, int) else 0
+        enriched.append({**item, "stagnant_chapters": max(0, stagnant), "arc_stagnant": stagnant >= 3})
+    return enriched
+
+
+def _enrich_foreshadowing(items: list, next_chapter: int) -> list[dict]:
+    enriched = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("id") or f"fs-{idx + 1}")
+        priority = item.get("priority") if item.get("priority") in ("major", "minor") else ("major" if item.get("target_chapter") else "minor")
+        enriched.append({**item, "id": fid, "priority": priority, "due_soon": _is_due_soon(item, next_chapter)})
+    return enriched
+
+
+def _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index, phase_meta=None):
+    chapter_number = chapter_index + 1
     assembled = assemble_context(settings, sources, explicit) + "\n\n" + build_budgeted_context(memory)
-    due = due_foreshadowing_block(memory, chapter_index + 1)
-    return f"{assembled}\n\n{due}" if due else assembled
+    phase, total, contract = phase_meta or ("expanding", 0, None)
+    blocks = [
+        story_phase_guidance_block(phase, chapter_number, total, contract) if phase != "expanding" else "",
+        character_arc_guidance_block(memory, chapter_number),
+        recent_tropes_guard_block(memory),
+        due_foreshadowing_block(memory, chapter_number),
+    ]
+    extra = "\n\n".join(block for block in blocks if block)
+    return f"{assembled}\n\n{extra}" if extra else assembled
 
 
 class WorkbenchService:
@@ -152,7 +200,7 @@ class WorkbenchService:
                 "text": target.content, "score": 0,
             })
         return {
-            "basis": basis, "context": _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index),
+            "basis": basis, "context": _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index, _novel_phase_meta(novel)),
             "sources": combined, "history": recent_history(conversation["messages"]), "retrieval_available": retrieval_available,
             "novel_type": novel.novel_type, "title": novel.title or "未命名作品",
             "chapter_index": chapter_index, "references": [(row["id"], row["version"]) for row in references],
@@ -324,22 +372,63 @@ class WorkbenchService:
             raw_state = extract_story_state(hierarchical)
         parsed = _parse_story_state_json(raw_state)
         next_chapter = chapter_count + 1
-        foreshadowing = [
-            {**item, "due_soon": _is_due_soon(item, next_chapter)}
-            for item in (parsed.get("foreshadowing") or []) if isinstance(item, dict)
-        ]
+        phase, target_chapters, _ = _novel_phase_meta(novel)
+        near_ending = bool(target_chapters > 0 and phase == "expanding" and chapter_count >= int(target_chapters * 0.8))
         return {
             "chapter_count": chapter_count,
+            "target_chapters": target_chapters,
+            "story_phase": phase,
+            "near_ending": near_ending,
             "updated_through_chapter": parsed.get("updated_through_chapter", 0),
             "timeline": parsed.get("timeline") or {},
             "last_transition": parsed.get("last_transition") or {},
             "locations": parsed.get("locations") or [],
-            "characters": parsed.get("characters") or [],
+            "characters": _enrich_characters(parsed.get("characters") or [], next_chapter),
             "open_conflicts": parsed.get("open_conflicts") or [],
-            "foreshadowing": foreshadowing,
+            "foreshadowing": _enrich_foreshadowing(parsed.get("foreshadowing") or [], next_chapter),
+            "recent_narrative_patterns": (parsed.get("recent_narrative_patterns") or [])[-6:],
             "revealed_secrets": parsed.get("revealed_secrets") or [],
             "unrevealed_secrets": parsed.get("unrevealed_secrets") or [],
         }
+
+    async def update_story_phase(self, context, novel_id, command):
+        tenant = str(context.tenant_id)
+        novel = await self.novels.find_by_id_with_chapters(tenant, novel_id)
+        if novel is None:
+            raise LookupError("作品不存在")
+        data = novel.progress.to_dict() if hasattr(novel.progress, "to_dict") else {}
+        data["story_phase"] = command.story_phase
+        if command.target_chapters is not None:
+            data["total_chapters"] = command.target_chapters
+        novel.progress = Progress(**data)
+        await self.novels.update(tenant, novel)
+        return {"story_phase": novel.progress.story_phase, "target_chapters": novel.progress.total_chapters}
+
+    async def update_foreshadowing(self, context, novel_id, foreshadowing_id: str, command):
+        from application.continuity import extract_story_state
+        tenant = str(context.tenant_id)
+        novel = await self.novels.find_by_id_with_chapters(tenant, novel_id)
+        if novel is None:
+            raise LookupError("作品不存在")
+        if not self.memory:
+            raise WorkbenchConflict("记忆服务未启用")
+        chapter_count = len(novel.chapters)
+        hierarchical = await self.memory.get_hierarchical_context(tenant, novel_id, max(chapter_count, 1))
+        parsed = _parse_story_state_json(extract_story_state(hierarchical))
+        items = _enrich_foreshadowing(parsed.get("foreshadowing") or [], chapter_count + 1)
+        matched = next((item for item in items if item["id"] == foreshadowing_id), None)
+        if matched is None:
+            raise LookupError("伏笔记录不存在")
+        if command.priority is not None:
+            matched["priority"] = command.priority
+        if command.status is not None:
+            matched["status"] = command.status
+        parsed["foreshadowing"] = [{k: v for k, v in item.items() if k != "due_soon"} for item in items]
+        await self.memory.store(
+            tenant, novel_id, json.dumps(parsed, ensure_ascii=False),
+            {"type": "story_state", "chapter_index": max(chapter_count - 1, 0)},
+        )
+        return await self.story_ledger(context, novel_id)
 
     async def patch_span(self, context, novel_id, asset_id, command, idempotency_key: str | None = None):
         from application.prose_polish import analyze_prose_readability, patch_prose_span, polish_chapter_prose
@@ -383,8 +472,10 @@ class WorkbenchService:
         memory = await self.memory.get_hierarchical_context(tenant, novel_id, len(novel.chapters)) if self.memory else ""
         settings_parts = [row["text"] for row in legacy_sources(novel)]
         settings_parts += [f"{row['title']}：\n{row['content']}" for row in assets if row["kind"] in ACTIVE_KINDS or row in references]
+        phase, target_chapters, ending_contract = _novel_phase_meta(novel)
+        effective_phase = command.story_phase or phase
         async with self.orchestrator.exclusive_operation(context, novel_id, "规划下一章场景节拍"):
-            seed = idempotency_key or f"{novel_id}:{chapter_number}:{command.guidance}"
+            seed = idempotency_key or f"{novel_id}:{chapter_number}:{effective_phase}:{command.guidance}"
             await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-beats:{tenant}:{seed}"), "conversation")
             llm = self.orchestrator._get_llm_instance()
             return await generate_next_chapter_beats(
@@ -392,6 +483,9 @@ class WorkbenchService:
                 chapter_number=chapter_number, guidance=command.guidance,
                 settings_text="\n\n".join(settings_parts), story_ledger=ledger,
                 memory_context=memory, previous_tail=previous_tail,
+                story_phase=effective_phase, total_chapters=target_chapters,
+                ending_contract=ending_contract,
+                selected_foreshadowing_ids=command.selected_foreshadowing_ids,
             )
 
     async def aclose(self):

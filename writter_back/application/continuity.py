@@ -99,6 +99,10 @@ def _state_character_lines(parsed: dict[str, Any]) -> list[str]:
             parts.append(f"状态={str(char['physical_state'])[:60]}")
         if char.get("goal"):
             parts.append(f"目标={str(char['goal'])[:50]}")
+        if char.get("arc_stage"):
+            parts.append(f"弧光={str(char['arc_stage'])[:35]}")
+        if char.get("core_belief"):
+            parts.append(f"执念={str(char['core_belief'])[:35]}")
         lines.append(f"- {name}：" + "｜".join(parts))
     for name, loc in loc_map.items():
         if name not in seen and loc:

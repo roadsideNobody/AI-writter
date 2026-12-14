@@ -837,6 +837,47 @@
   gap: 6px;
 }
 
+.ledger-item-muted {
+  opacity: 0.62;
+}
+
+.phase-select {
+  min-width: 88px;
+}
+
+.phase-nudge-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 14px;
+  background: var(--wb-accent-soft);
+  border-bottom: 1px solid rgba(230, 75, 50, 0.25);
+  font-size: 12px;
+  color: var(--wb-ink);
+}
+
+.wizard-clues-box {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #e6dfd5;
+  background: #faf8f5;
+}
+
+.wizard-clues-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.wizard-clues-title small {
+  color: #88817a;
+}
+
 .ledger-item p {
   margin: 4px 0 0;
   font-size: 13px;

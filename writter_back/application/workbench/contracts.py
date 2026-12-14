@@ -57,6 +57,9 @@ class AdoptInput(Contract):
 
 
 SpanPatchMode = Literal["de_ai", "dialogue", "conflict", "tighten", "custom"]
+StoryPhase = Literal["expanding", "converging", "finale"]
+ForeshadowingPriority = Literal["major", "minor"]
+ForeshadowingStatus = Literal["open", "resolved", "ignored"]
 
 
 class SpanPatchInput(Contract):
@@ -70,3 +73,15 @@ class SpanPatchInput(Contract):
 class NextChapterBeatsInput(Contract):
     guidance: str = Field(default="", max_length=2000)
     reference_ids: list[UUID] = Field(default_factory=list, max_length=20)
+    selected_foreshadowing_ids: list[str] = Field(default_factory=list, max_length=6)
+    story_phase: StoryPhase | None = None
+
+
+class StoryPhaseInput(Contract):
+    story_phase: StoryPhase
+    target_chapters: int | None = Field(default=None, ge=1, le=500)
+
+
+class ForeshadowingUpdateInput(Contract):
+    priority: ForeshadowingPriority | None = None
+    status: ForeshadowingStatus | None = None

@@ -15,12 +15,14 @@ from application.workbench.contracts import (
     AdoptInput,
     AssetEdit,
     AssetInput,
+    ForeshadowingUpdateInput,
     MessageInput,
     NextChapterBeatsInput,
     SpanPatchInput,
+    StoryPhaseInput,
     WorkbenchConflict,
 )
-from application.workbench.service import legacy_sources
+from application.workbench.service import _novel_phase_meta, legacy_sources
 from config import settings
 from infrastructure.database.workbench_repository import TERMINAL
 
@@ -65,8 +67,12 @@ async def overview(novel_id: UUID, context=Depends(get_tenant_context), service=
     tenant, novel = str(context.tenant_id), str(novel_id)
     value = await service.novels.find_by_id_with_chapters(tenant, novel)
     await service.repository.ensure_index(tenant, novel)
+    story_phase, target_chapters, _ = _novel_phase_meta(value)
     return {
-        "novel": {"id": novel, "title": value.title, "novel_type": value.novel_type},
+        "novel": {
+            "id": novel, "title": value.title, "novel_type": value.novel_type,
+            "story_phase": story_phase, "target_chapters": target_chapters,
+        },
         "conversations": await service.repository.conversations(tenant, novel),
         "assets": await service.repository.assets(tenant, novel),
         "chapters": [{"id": str(row.id), "title": row.title, "chapter_index": row.chapter_index, "version": row.version,
@@ -192,6 +198,27 @@ async def adopt(novel_id: UUID, asset_id: UUID, command: AdoptInput, request: Re
 @router.get("/story-ledger")
 async def story_ledger(novel_id: UUID, context=Depends(get_tenant_context), service=Depends(get_workbench)):
     return await invoke(service.story_ledger(context, str(novel_id)))
+
+
+@router.patch("/story-phase")
+async def update_story_phase(
+    novel_id: UUID,
+    command: StoryPhaseInput,
+    context=Depends(get_tenant_context),
+    service=Depends(get_workbench),
+):
+    return await invoke(service.update_story_phase(context, str(novel_id), command))
+
+
+@router.patch("/foreshadowing/{foreshadowing_id}")
+async def update_foreshadowing(
+    novel_id: UUID,
+    foreshadowing_id: str,
+    command: ForeshadowingUpdateInput,
+    context=Depends(get_tenant_context),
+    service=Depends(get_workbench),
+):
+    return await invoke(service.update_foreshadowing(context, str(novel_id), foreshadowing_id, command))
 
 
 @router.post("/next-chapter/beats")

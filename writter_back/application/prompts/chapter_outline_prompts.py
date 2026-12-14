@@ -3,6 +3,11 @@
 import json
 
 from application.continuity import build_budgeted_context, build_story_bible, due_foreshadowing_block
+from application.narrative_guards import (
+    character_arc_guidance_block,
+    recent_tropes_guard_block,
+    story_phase_guidance_block,
+)
 from application.prompts.genre_strategy import genre_strategy_block
 from application.prompts.outline_prompts import volume_for_chapter
 from application.prompts.reader_contract import reader_contract_outline_rules
@@ -68,6 +73,18 @@ def _planning_contract(schema_version: int) -> tuple[str, str]:
     return rule, field
 
 
+def _infer_outline_phase(total_outline: dict, chapter_index: int) -> str:
+    explicit = str(total_outline.get("story_phase") or "").strip()
+    if explicit in ("expanding", "converging", "finale"):
+        return explicit
+    total = int(total_outline.get("total_chapters", 0) or 0)
+    if total > 0 and chapter_index >= total:
+        return "finale"
+    if total >= 5 and chapter_index >= max(total - 2, int(total * 0.85)):
+        return "converging"
+    return "expanding"
+
+
 def _append_outline_addons(
     prompt: str,
     total_outline: dict,
@@ -82,8 +99,21 @@ def _append_outline_addons(
         )
     if total_outline.get("reader_quality_version") == 1 and chapter_index <= 3:
         prompt += "\n" + entry_rules(chapter_index)
-    due = due_foreshadowing_block(memory_context, chapter_index)
-    return f"{prompt}\n\n{due}" if due else prompt
+    main_plot = total_outline.get("main_plot") if isinstance(total_outline.get("main_plot"), dict) else {}
+    total = int(total_outline.get("total_chapters", 0) or 0)
+    addons = [
+        story_phase_guidance_block(
+            _infer_outline_phase(total_outline, chapter_index),
+            chapter_index,
+            total,
+            main_plot.get("ending_contract"),
+        ),
+        character_arc_guidance_block(memory_context, chapter_index),
+        recent_tropes_guard_block(memory_context),
+        due_foreshadowing_block(memory_context, chapter_index),
+    ]
+    extra = "\n\n".join(block for block in addons if block)
+    return f"{prompt}\n\n{extra}" if extra else prompt
 
 
 def build_chapter_outline_prompt(

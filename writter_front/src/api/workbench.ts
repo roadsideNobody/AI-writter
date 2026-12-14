@@ -13,6 +13,7 @@ import type {
   SpanPatchRequest,
   SpanPatchResponse,
   StoryLedgerResponse,
+  StoryPhase,
   WorkbenchAsset,
   WorkbenchConversation,
   WorkbenchJob,
@@ -101,9 +102,16 @@ export const workbenchApi = {
   })),
   storyLedger: (novelId: string, signal?: AbortSignal) =>
     data<StoryLedgerResponse>(apiClient.get(`${path(novelId)}/story-ledger`, { signal })),
+  updateStoryPhase: (novelId: string, payload: { story_phase: StoryPhase; target_chapters?: number }) =>
+    data<{ story_phase: StoryPhase; target_chapters: number }>(apiClient.patch(`${path(novelId)}/story-phase`, payload)),
+  updateForeshadowing: (
+    novelId: string,
+    foreshadowingId: string,
+    payload: { priority?: 'major' | 'minor'; status?: 'open' | 'resolved' | 'ignored' },
+  ) => data<StoryLedgerResponse>(apiClient.patch(`${path(novelId)}/foreshadowing/${encodeURIComponent(foreshadowingId)}`, payload)),
   planNextChapterBeats: (
     novelId: string,
-    payload: { guidance: string; reference_ids: string[] },
+    payload: { guidance: string; reference_ids: string[]; selected_foreshadowing_ids?: string[]; story_phase?: StoryPhase },
     idempotencyKey = createIdempotencyKey(),
   ) => data<NextChapterBeatsResponse>(apiClient.post(`${path(novelId)}/next-chapter/beats`, payload, {
     headers: { 'Idempotency-Key': idempotencyKey },

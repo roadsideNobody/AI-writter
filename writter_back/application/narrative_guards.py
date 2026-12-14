@@ -1,0 +1,202 @@
+"""Character dynamic arc, trope anti-repetition, and story-phase convergence guards."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from typing import Any
+
+from application.continuity import extract_story_state
+
+
+def _parse_state(raw_or_memory: str) -> dict[str, Any]:
+    raw = extract_story_state(raw_or_memory) or str(raw_or_memory or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _format_relationship_brief(raw_rels: Any) -> str:
+    if isinstance(raw_rels, dict):
+        pairs = [f"{k}:{v}" for k, v in list(raw_rels.items())[:3] if k and v]
+        return "、".join(pairs)
+    if isinstance(raw_rels, list):
+        items = [str(item).strip() for item in raw_rels[:3] if str(item).strip()]
+        return "、".join(items)
+    return ""
+
+
+def _character_arc_line(char: dict[str, Any], chapter_number: int) -> str:
+    name = str(char.get("name") or "").strip()
+    if not name:
+        return ""
+    parts: list[str] = []
+    if char.get("arc_stage"):
+        parts.append(f"阶段={str(char['arc_stage'])[:40]}")
+    if char.get("core_belief"):
+        parts.append(f"执念={str(char['core_belief'])[:45]}")
+    rel_text = _format_relationship_brief(char.get("relationships"))
+    if rel_text:
+        parts.append(f"关系={rel_text[:60]}")
+    last_shift = char.get("last_shift_chapter")
+    if isinstance(last_shift, int) and chapter_number - last_shift >= 3:
+        gap = chapter_number - last_shift
+        parts.append(f"【弧光停滞已{gap}章：本章须通过冲突推动其立场/关系/筹码至少1处不可逆偏移】")
+    return f"- {name}：" + "｜".join(parts) if parts else ""
+
+
+def character_arc_guidance_block(raw_or_memory: str, chapter_number: int) -> str:
+    """Build dynamic character arc summary and stagnation warnings from S-layer state."""
+    parsed = _parse_state(raw_or_memory)
+    characters = parsed.get("characters") or []
+    lines = [
+        line
+        for char in characters[:8]
+        if isinstance(char, dict) and (line := _character_arc_line(char, chapter_number))
+    ]
+    if not lines:
+        return ""
+    return "【角色动态弧光与僵化预警（严禁人物原地踏步或反派沦为工具人）】\n" + "\n".join(lines)
+
+
+def _collect_pattern_values(patterns: list[dict[str, Any]], key: str) -> list[str]:
+    values: list[str] = []
+    for item in patterns:
+        raw = item.get(key)
+        if isinstance(raw, str) and raw.strip():
+            values.append(raw.strip())
+        elif isinstance(raw, list):
+            values.extend(str(v).strip() for v in raw if str(v).strip())
+    return values
+
+
+def _blocked_values(patterns: list[dict[str, Any]], key: str) -> list[str]:
+    values = _collect_pattern_values(patterns, key)
+    counts = Counter(values)
+    last_val = patterns[-1].get(key) if patterns else None
+    last_items = (
+        [last_val.strip()] if isinstance(last_val, str) and last_val.strip()
+        else [str(v).strip() for v in last_val if str(v).strip()] if isinstance(last_val, list)
+        else []
+    )
+    flagged = [val for val, cnt in counts.items() if cnt >= 2]
+    for item in last_items:
+        if item not in flagged:
+            flagged.append(item)
+    return flagged[:4]
+
+
+def recent_tropes_guard_block(raw_or_memory: str) -> str:
+    """Build an anti-repetition blacklist from the recent 6 chapters' narrative patterns."""
+    parsed = _parse_state(raw_or_memory)
+    raw_patterns = parsed.get("recent_narrative_patterns") or []
+    patterns = [item for item in raw_patterns[-6:] if isinstance(item, dict)]
+    if not patterns:
+        return ""
+    fields = (
+        ("opening_type", "开场切入"),
+        ("conflict_method", "冲突手法"),
+        ("resolution_method", "破局方式"),
+        ("ending_mode", "章尾钩子"),
+        ("motifs", "高频意象"),
+    )
+    lines: list[str] = []
+    for key, label in fields:
+        blocked = _blocked_values(patterns, key)
+        if blocked:
+            lines.append(f"- 避免复用【{label}】：{' / '.join(blocked)}")
+    if not lines:
+        return ""
+    return (
+        f"【近 {len(patterns)} 章已用桥段避重黑名单（本章请换新场景动作、新破局手段与新收尾节奏）】\n"
+        + "\n".join(lines)
+    )
+
+
+def _format_ending_contract(ending_contract: Any) -> str:
+    if not ending_contract:
+        return ""
+    if isinstance(ending_contract, str):
+        return ending_contract.strip()[:260]
+    if isinstance(ending_contract, dict):
+        return json.dumps(ending_contract, ensure_ascii=False)[:260]
+    return str(ending_contract)[:260]
+
+
+def story_phase_guidance_block(
+    story_phase: str,
+    chapter_number: int,
+    total_chapters: int = 0,
+    ending_contract: Any = None,
+) -> str:
+    """Return concrete pacing and ending-convergence rules for the active story phase."""
+    phase = story_phase if story_phase in ("expanding", "converging", "finale") else "expanding"
+    progress = f"第 {chapter_number} 章" + (f" / 计划共 {total_chapters} 章" if total_chapters > 0 else "")
+    contract = _format_ending_contract(ending_contract)
+    contract_line = f"\n- 全书结局契约：{contract}" if contract else ""
+    if phase == "converging":
+        return (
+            f"【当前阶段：收网期（{progress}）】\n"
+            "- 禁止引入全新未铺垫角色或另开无关副本；允许基于已存在人物与伏笔制造终局反转与压力升级。\n"
+            "- 本章集中推动并自然回收 1-2 条已勾选主线伏笔，通过行动与对白揭晓，严禁反派独白打包汇报。"
+            f"{contract_line}"
+        )
+    if phase == "finale":
+        return (
+            f"【当前阶段：大结局终章（{progress}）】\n"
+            "- 本章必须完成核心主线兑现、主角执念落地与主要对手的对等收束。\n"
+            "- 关闭常规断章悬崖要求：章尾不得强行抛出新悬念或新反派，改为情绪释放、命运落定与余韵收官。"
+            f"{contract_line}"
+        )
+    return (
+        f"【当前阶段：连载推进期（{progress}）】\n"
+        "- 保持高密度人际冲突、主动施压与局面递进，章尾切在动态悬崖边保持追更欲望。"
+    )
+
+
+def _foreshadowing_line(item: dict[str, Any], chapter_number: int, *, forced: bool = False) -> str:
+    desc = str(item.get("description") or "").strip()
+    if not desc:
+        return ""
+    intro = item.get("introduced_chapter", "?")
+    target = item.get("target_chapter")
+    priority = "主线" if item.get("priority") == "major" else "线索"
+    if forced:
+        return f"- [作者指定本章必推进｜{priority}｜第{intro}章埋设] {desc}"
+    if isinstance(target, int) and target - chapter_number <= 2:
+        return f"- [{priority}临期｜第{intro}章埋设→第{target}章] {desc}"
+    if target is None and isinstance(intro, int) and intro < chapter_number:
+        return f"- [{priority}遗留｜第{intro}章埋设] {desc}"
+    return ""
+
+
+def selected_foreshadowing_block(
+    raw_or_memory: str,
+    chapter_number: int,
+    selected_ids: list[str] | None = None,
+) -> str:
+    """Surface author-picked foreshadowings first, then due major/open clues (skipping ignored)."""
+    parsed = _parse_state(raw_or_memory)
+    items = [item for item in (parsed.get("foreshadowing") or []) if isinstance(item, dict)]
+    picked_set = {str(fid).strip() for fid in (selected_ids or []) if str(fid).strip()}
+    forced: list[str] = []
+    due_major: list[str] = []
+    due_other: list[str] = []
+    for item in items:
+        if item.get("status", "open") != "open":
+            continue
+        fid = str(item.get("id") or "").strip()
+        if fid and fid in picked_set:
+            if line := _foreshadowing_line(item, chapter_number, forced=True):
+                forced.append(line)
+            continue
+        if line := _foreshadowing_line(item, chapter_number):
+            (due_major if item.get("priority") == "major" else due_other).append(line)
+    chosen = (forced + due_major + due_other)[:6]
+    if not chosen:
+        return ""
+    return "【待推进/回收伏笔（单章建议自然落地 1-2 条，通过行动与对白揭晓）】\n" + "\n".join(chosen)

@@ -302,3 +302,86 @@ def test_add_continuity_memories_writes_story_state_snapshot() -> None:
     types = [getattr(item, "meta_data", {}).get("type") for item in added]
     assert "story_state" in types
     assert "story_state_snapshot" in types
+
+
+def test_narrative_guards_surface_character_arc_stagnation_tropes_and_phase() -> None:
+    import json
+    from application.narrative_guards import (
+        character_arc_guidance_block,
+        recent_tropes_guard_block,
+        selected_foreshadowing_block,
+        story_phase_guidance_block,
+    )
+
+    state = {
+        "characters": [
+            {
+                "name": "汤寒光", "arc_stage": "被动防守", "core_belief": "谁都不信",
+                "relationships": {"老周": "半信半疑"}, "last_shift_chapter": 1,
+            },
+            {
+                "name": "雨衣人", "arc_stage": "步步紧逼", "core_belief": "夺回录像",
+                "last_shift_chapter": 4,
+            },
+        ],
+        "foreshadowing": [
+            {"id": "f-major", "description": "失物盒夹层编号", "introduced_chapter": 1, "target_chapter": 6, "priority": "major", "status": "open"},
+            {"id": "f-ignored", "description": "门口褪色海报", "introduced_chapter": 1, "target_chapter": 5, "priority": "minor", "status": "ignored"},
+        ],
+        "recent_narrative_patterns": [
+            {"chapter_number": 3, "opening_type": "门外异响切入", "conflict_method": "封闭空间盘问", "resolution_method": "报错颜色钓鱼", "ending_mode": "手机来电"},
+            {"chapter_number": 4, "opening_type": "门外异响切入", "conflict_method": "假凭证试探", "resolution_method": "报错颜色钓鱼", "ending_mode": "停电黑屏"},
+        ],
+    }
+    raw = f"<S层故事状态>\n{json.dumps(state, ensure_ascii=False)}"
+
+    arc_block = character_arc_guidance_block(raw, chapter_number=5)
+    assert "汤寒光" in arc_block and "弧光停滞已4章" in arc_block
+    assert "雨衣人" in arc_block and "停滞" not in arc_block.split("雨衣人")[1]
+
+    trope_block = recent_tropes_guard_block(raw)
+    assert "门外异响切入" in trope_block
+    assert "报错颜色钓鱼" in trope_block
+    assert "停电黑屏" in trope_block
+
+    clue_block = selected_foreshadowing_block(raw, chapter_number=5, selected_ids=["f-major"])
+    assert "失物盒夹层编号" in clue_block
+    assert "作者指定本章必推进" in clue_block
+    assert "门口褪色海报" not in clue_block
+
+    finale_block = story_phase_guidance_block("finale", 10, 10, {"resolution": "真凶落网"})
+    assert "大结局终章" in finale_block
+    assert "关闭常规断章悬崖要求" in finale_block
+    assert "真凶落网" in finale_block
+
+
+def test_automated_pipeline_prompts_include_arc_and_trope_guards() -> None:
+    import json
+    from application.prompts.chapter_outline_prompts import build_chapter_outline_prompt
+    from application.prompts.chapter_writer_prompts import build_first_scene_prompt
+
+    state = {
+        "characters": [{"name": "陈默", "arc_stage": "孤狼", "core_belief": "绝不妥协", "last_shift_chapter": 1}],
+        "recent_narrative_patterns": [
+            {"chapter_number": 4, "opening_type": "深夜电话", "conflict_method": "当面质问", "resolution_method": "反套话", "ending_mode": "警笛声"},
+        ],
+    }
+    memory = f"<S层故事状态>\n{json.dumps(state, ensure_ascii=False)}"
+    outline_prompt = build_chapter_outline_prompt(
+        chapter_index=5, novel_type="suspense", title="夜班",
+        total_outline={"total_chapters": 5, "main_plot": {"ending_contract": "彻底揭穿顶包案"}},
+        memory_context=memory,
+    )
+    assert "大结局终章" in outline_prompt
+    assert "弧光停滞已4章" in outline_prompt
+    assert "深夜电话" in outline_prompt
+
+    scene_prompt = build_first_scene_prompt(
+        scene={"location": "便利店", "characters": ["陈默"], "events": ["入场"]},
+        chapter_outline={"chapter_number": 5, "chapter_goal": "收尾"},
+        novel_type="suspense", title="夜班", chapter_num=5, ch_title="终章",
+        memory_context=memory, target_words=3000, total_scenes=3,
+        logic_hooks={"callback": "无", "setup": "无"}, internal_monologue="",
+    )
+    assert "弧光停滞已4章" in scene_prompt
+    assert "反套话" in scene_prompt
