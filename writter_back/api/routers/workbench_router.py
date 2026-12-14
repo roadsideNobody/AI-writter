@@ -221,6 +221,15 @@ async def update_foreshadowing(
     return await invoke(service.update_foreshadowing(context, str(novel_id), foreshadowing_id, command))
 
 
+@router.get("/next-chapter/beats")
+async def get_next_chapter_beats(
+    novel_id: UUID,
+    context=Depends(get_tenant_context),
+    service=Depends(get_workbench),
+):
+    return await invoke(service.beats_status(context, str(novel_id)))
+
+
 @router.post("/next-chapter/beats")
 async def next_chapter_beats(
     novel_id: UUID,

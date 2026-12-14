@@ -147,12 +147,13 @@ function AssetEditor({ novelId, draft, editing, onClose, onSaved }: {
   </Modal>
 }
 
-function AdoptionDialog({ novelId, asset, chapters, onClose, onAdopted }: {
+function AdoptionDialog({ novelId, asset, chapters, onClose, onAdopted, onActivityChange }: {
   novelId: string
   asset?: WorkbenchAsset
   chapters: ChapterSummary[]
   onClose: () => void
   onAdopted: () => void
+  onActivityChange?: (activity?: string) => void
 }) {
   const { message } = App.useApp()
   const [form] = Form.useForm<AdoptionFormValues>()
@@ -163,6 +164,7 @@ function AdoptionDialog({ novelId, asset, chapters, onClose, onAdopted }: {
     const values = await form.validateFields()
     const selected = chapters.find((chapter) => chapter.id === values.target_chapter_id)
     setSaving(true)
+    onActivityChange?.(`正在将《${asset.title}》采纳为正式章节并更新故事记忆…`)
     try {
       await workbenchApi.adoptAsset(novelId, asset.id, {
         expected_version: asset.version,
@@ -179,10 +181,21 @@ function AdoptionDialog({ novelId, asset, chapters, onClose, onAdopted }: {
       message.error(workbenchErrorMessage(error))
     } finally {
       setSaving(false)
+      onActivityChange?.(undefined)
     }
   }
-  return <Modal title="采用章节草稿" open={Boolean(asset)} onCancel={onClose} onOk={() => void submit()}
-    okText="确认采用" confirmLoading={saving} destroyOnHidden>
+  return <Modal
+    title="采用章节草稿"
+    open={Boolean(asset)}
+    onCancel={() => { if (!saving) onClose() }}
+    onOk={() => void submit()}
+    okText="确认采用"
+    confirmLoading={saving}
+    closable={!saving}
+    mask={{ closable: !saving }}
+    cancelButtonProps={{ disabled: saving }}
+    destroyOnHidden
+  >
     <Alert type="warning" showIcon title="采用后将写入正式章节，并更新作品进度与记忆。" />
     <Form form={form} layout="vertical" initialValues={{
       acceptance: defaultAcceptance(asset), target: 'append', chapter_number: chapters.length + 1,
@@ -267,6 +280,7 @@ export function AssetWorkspace({
   onRepairIssue,
   onOpenCanvas,
   onCarryToNextChapter,
+  onActivityChange,
 }: {
   novelId: string
   assets: WorkbenchAsset[]
@@ -281,6 +295,7 @@ export function AssetWorkspace({
   onRepairIssue?: (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => void
   onOpenCanvas?: (asset: WorkbenchAsset) => void
   onCarryToNextChapter?: (guidance: string) => void
+  onActivityChange?: (activity?: string) => void
 }) {
   const { message } = App.useApp()
   const [editorDraft, setEditorDraft] = useState<AssetDraft>()
@@ -350,9 +365,10 @@ export function AssetWorkspace({
   }
   const review = async (asset: WorkbenchAsset) => {
     setReviewingId(asset.id)
+    onActivityChange?.(`正在审阅章节草稿《${asset.title}》…`)
     try { const value = await workbenchApi.reviewAsset(novelId, asset.id, asset.version); setReviewDetails(value); message.success('章节草稿已审阅'); onChanged() }
     catch (error) { message.error(workbenchErrorMessage(error)) }
-    finally { setReviewingId(undefined) }
+    finally { setReviewingId(undefined); onActivityChange?.(undefined) }
   }
   const search = async (query: string) => {
     if (!query.trim()) return
@@ -477,7 +493,7 @@ export function AssetWorkspace({
       <Select aria-label="目标作品" value={copyTarget} onChange={setCopyTarget} placeholder="选择目标作品" style={{ width: '100%' }}
         options={novels.map((novel) => ({ value: novel.id, label: novel.title || '未命名作品' }))} />
     </Modal>
-    <AdoptionDialog novelId={novelId} asset={adopting} chapters={chapters} onClose={() => setAdopting(undefined)} onAdopted={onChanged} />
+    <AdoptionDialog novelId={novelId} asset={adopting} chapters={chapters} onClose={() => setAdopting(undefined)} onAdopted={onChanged} onActivityChange={onActivityChange} />
     <ReviewDrawer asset={reviewDetails} onClose={() => setReviewDetails(undefined)} onRepairIssue={onRepairIssue} />
     <DraftCanvasDrawer novelId={novelId} asset={polishing} onClose={() => setPolishing(undefined)} onSaved={onChanged} />
     <SourceDrawer sources={sources} available={searchAvailable} open={sourceOpen} onClose={() => setSourceOpen(false)} />

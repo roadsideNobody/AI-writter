@@ -22,6 +22,7 @@ class Progress:
     plan_status: str = "missing"
     drift_severity: str = "none"
     story_phase: str = "expanding"  # expanding, converging, finale
+    pending_beats: dict[str, Any] | None = None
     checkpoint_sync: dict[str, Any] | None = None
 
     def update_progress(self, current: int, total: int) -> None:
@@ -54,6 +55,8 @@ class Progress:
             "drift_severity": self.drift_severity,
             "story_phase": self.story_phase,
         }
+        if self.pending_beats is not None:
+            payload["pending_beats"] = self.pending_beats
         if self.checkpoint_sync is not None:
             payload["checkpoint_sync"] = self.checkpoint_sync
         return payload

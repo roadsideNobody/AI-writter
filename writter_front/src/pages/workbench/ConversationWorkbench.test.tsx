@@ -12,7 +12,7 @@ const { api, novelApi } = vi.hoisted(() => ({
     createMessage: vi.fn(), job: vi.fn(), stopJob: vi.fn(), retryJob: vi.fn(), streamJob: vi.fn(),
     createAsset: vi.fn(), updateAsset: vi.fn(), assetVersions: vi.fn(), copyAsset: vi.fn(),
     reviewAsset: vi.fn(), adoptAsset: vi.fn(), patchAssetSpan: vi.fn(), storyLedger: vi.fn(),
-    updateStoryPhase: vi.fn(), updateForeshadowing: vi.fn(), planNextChapterBeats: vi.fn(), search: vi.fn(), reindex: vi.fn(),
+    updateStoryPhase: vi.fn(), updateForeshadowing: vi.fn(), beatsStatus: vi.fn(), planNextChapterBeats: vi.fn(), search: vi.fn(), reindex: vi.fn(),
   },
   novelApi: { list: vi.fn(), chapter: vi.fn(), updateChapter: vi.fn(), exportManuscript: vi.fn() },
 }))
@@ -58,7 +58,11 @@ function mount() {
 }
 
 const browserGetComputedStyle = window.getComputedStyle.bind(window)
-beforeEach(() => { vi.spyOn(window, 'getComputedStyle').mockImplementation((element) => browserGetComputedStyle(element)) })
+beforeEach(() => {
+  window.sessionStorage.clear()
+  api.beatsStatus.mockResolvedValue({ chapter_number: 2, running: false, started_at: null, plan: null })
+  vi.spyOn(window, 'getComputedStyle').mockImplementation((element) => browserGetComputedStyle(element))
+})
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.clearAllMocks() })
 
 describe('conversation workbench', () => {
@@ -503,5 +507,28 @@ describe('conversation workbench', () => {
       selected_foreshadowing_ids: ['fs-1'],
       story_phase: 'converging',
     })))
+  })
+
+  it('preserves in-flight beats generation across drawer close and restores pending beats on reload', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    const savedPlan = {
+      chapter_number: 2, story_phase: 'expanding', title: '井口回音', chapter_goal: '探明井下异响',
+      beats: [{ location: '井台', characters: '陈碑', opponent_move: '铁链震动', protagonist_action: '探灯下照', dialogue_focus: '隔井对喊', outcome: '认出熟悉声音' }],
+      exit_hook: '手机屏幕忽然黑屏。', due_foreshadowing: [],
+    }
+    api.beatsStatus.mockResolvedValue({ chapter_number: 2, running: false, started_at: null, plan: savedPlan })
+
+    mount()
+
+    // Restored pending beats immediately reflect on the CTA and drawer without regenerating
+    expect(await screen.findByRole('button', { name: /待确认节拍/ })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /待确认节拍/ }))
+    expect(await screen.findByDisplayValue('井口回音')).toBeInTheDocument()
+
+    // Closing and reopening preserves the beats card intact
+    fireEvent.click(screen.getByRole('button', { name: '暂存并关闭' }))
+    fireEvent.click(screen.getByRole('button', { name: /待确认节拍/ }))
+    expect(await screen.findByDisplayValue('井口回音')).toBeInTheDocument()
   })
 })

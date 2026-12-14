@@ -22,6 +22,9 @@ export function ChapterNavigationSidebar({
   nextChapterNumber,
   loading,
   disabledWrite,
+  beatsPlanning = false,
+  beatsElapsed = 0,
+  hasPendingBeats = false,
   onSelectChapter,
   onStartNextChapter,
   onSelectConversation,
@@ -36,6 +39,9 @@ export function ChapterNavigationSidebar({
   nextChapterNumber: number
   loading: boolean
   disabledWrite: boolean
+  beatsPlanning?: boolean
+  beatsElapsed?: number
+  hasPendingBeats?: boolean
   onSelectChapter: (chapter: ChapterSummary) => void
   onStartNextChapter: () => void
   onSelectConversation: (id: string) => void
@@ -75,10 +81,15 @@ export function ChapterNavigationSidebar({
           type="primary"
           block
           icon={<ThunderboltOutlined />}
+          loading={beatsPlanning}
           disabled={disabledWrite}
           onClick={onStartNextChapter}
         >
-          写第 {nextChapterNumber} 章
+          {beatsPlanning
+            ? `节拍生成中${beatsElapsed > 0 ? ` (${beatsElapsed}s)` : ''}…`
+            : hasPendingBeats
+              ? `继续确认第 ${nextChapterNumber} 章节拍`
+              : `写第 ${nextChapterNumber} 章`}
         </Button>
       </div>
 

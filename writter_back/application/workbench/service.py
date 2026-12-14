@@ -156,6 +156,31 @@ class WorkbenchService:
         self.repository, self.novels = repository, novel_repository
         self.orchestrator, self.quota, self.memory = orchestrator, quota, memory
         self.tasks = {}
+        self._inflight: dict[str, asyncio.Task] = {}
+        self._inflight_meta: dict[str, dict] = {}
+
+    async def _coalesce(self, key: str, meta: dict, coro_factory):
+        existing = self._inflight.get(key)
+        if existing is not None and not existing.done():
+            return await asyncio.shield(existing)
+        task = asyncio.create_task(coro_factory())
+        self._inflight[key] = task
+        self._inflight_meta[key] = {**meta, "started_at": time.time()}
+        def _cleanup(done):
+            if self._inflight.get(key) is done:
+                self._inflight.pop(key, None)
+                self._inflight_meta.pop(key, None)
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
+    async def _save_pending_beats(self, tenant: str, novel_id: str, plan: dict) -> None:
+        novel = await self.novels.find_by_id(tenant, novel_id)
+        if novel is None:
+            return
+        data = novel.progress.to_dict() if hasattr(novel.progress, "to_dict") else {}
+        data["pending_beats"] = plan
+        novel.progress = Progress(**data)
+        await self.novels.update(tenant, novel)
 
     async def snapshot(self, context, novel_id, conversation_id, command):
         tenant = str(context.tenant_id)
@@ -295,13 +320,20 @@ class WorkbenchService:
         return result
 
     async def review(self, context, novel_id, asset_id, version):
-        from application.agents.reflection_node import _review_content, _quality_gate
         tenant = str(context.tenant_id)
         asset = await self.repository.asset(tenant, novel_id, asset_id)
         if asset is None:
             raise LookupError("资产不存在")
         if asset["version"] != version or asset["kind"] != "chapter":
             raise WorkbenchConflict("请选择当前版本的章节草稿")
+        key = f"review:{tenant}:{novel_id}:{asset_id}:{version}"
+        return await self._coalesce(
+            key, {"kind": "review", "asset_id": asset_id},
+            lambda: self._run_review(context, tenant, novel_id, asset_id, version, asset),
+        )
+
+    async def _run_review(self, context, tenant, novel_id, asset_id, version, asset):
+        from application.agents.reflection_node import _review_content, _quality_gate
         async with self.orchestrator.exclusive_operation(context, novel_id, "审读章节草稿"):
             run_id = uuid5(NAMESPACE_URL, f"workbench-review:{tenant}:{asset_id}:{version}")
             await self.quota.reserve(context, run_id, "review")
@@ -324,8 +356,6 @@ class WorkbenchService:
             })
 
     async def adopt(self, context, novel_id, asset_id, command):
-        from application.agents.persist_node import _generate_summary, _generate_story_state
-        from application.continuity import extract_story_state
         tenant = str(context.tenant_id)
         asset = await self.repository.asset(tenant, novel_id, asset_id)
         if asset is None:
@@ -335,6 +365,15 @@ class WorkbenchService:
         old = asset["provenance"].get("adoption")
         if old and old["asset_version"] == command.expected_version:
             return old
+        key = f"adopt:{tenant}:{novel_id}:{asset_id}:{command.expected_version}"
+        return await self._coalesce(
+            key, {"kind": "adopt", "asset_id": asset_id},
+            lambda: self._run_adopt(context, tenant, novel_id, asset_id, command, asset),
+        )
+
+    async def _run_adopt(self, context, tenant, novel_id, asset_id, command, asset):
+        from application.agents.persist_node import _generate_summary, _generate_story_state
+        from application.continuity import extract_story_state
         async with self.orchestrator.exclusive_operation(context, novel_id, "采纳正式章节"):
             basis = await self.repository.basis(tenant, novel_id)
             generated_basis = asset["provenance"].get("snapshot", {}).get("basis")
@@ -431,7 +470,6 @@ class WorkbenchService:
         return await self.story_ledger(context, novel_id)
 
     async def patch_span(self, context, novel_id, asset_id, command, idempotency_key: str | None = None):
-        from application.prose_polish import analyze_prose_readability, patch_prose_span, polish_chapter_prose
         tenant = str(context.tenant_id)
         asset = await self.repository.asset(tenant, novel_id, asset_id)
         if asset is None:
@@ -441,32 +479,65 @@ class WorkbenchService:
         content = asset["content"]
         if command.start >= command.end or command.end > len(content):
             raise WorkbenchConflict("选中范围无效，请重新选择需要改写的文本")
-        async with self.orchestrator.exclusive_operation(context, novel_id, "局部精修草稿"):
-            key_seed = idempotency_key or f"{asset_id}:{asset['version']}:{command.start}:{command.end}:{command.mode}:{command.instruction}"
-            await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-span:{tenant}:{key_seed}"), "conversation")
-            novel = await self.novels.find_by_id(tenant, novel_id)
-            novel_type = getattr(novel, "novel_type", "suspense") or "suspense"
-            writer_getter = getattr(self.orchestrator, "_get_writer_llm_instance", self.orchestrator._get_llm_instance)
-            llm = writer_getter()
-            if command.start == 0 and command.end == len(content) and command.mode == "de_ai" and not command.instruction.strip():
-                before = analyze_prose_readability(content)
-                replacement = await polish_chapter_prose(llm, content, novel_type)
-                return {
-                    "asset_id": asset_id, "asset_version": asset["version"], "start": 0, "end": len(content),
-                    "original_span": content, "replacement_span": replacement,
-                    "readability_before": before, "readability_after": analyze_prose_readability(replacement),
-                }
-            result = await patch_prose_span(llm, content, command.start, command.end, novel_type, command.mode, command.instruction)
-            return {"asset_id": asset_id, "asset_version": asset["version"], **result}
+        key = f"span:{tenant}:{novel_id}:{asset_id}:{asset['version']}:{command.start}:{command.end}:{command.mode}"
+        return await self._coalesce(
+            key, {"kind": "patch_span", "asset_id": asset_id},
+            lambda: self._run_patch_span(context, tenant, novel_id, asset_id, asset, command, idempotency_key),
+        )
+
+    async def _run_patch_span(self, context, tenant, novel_id, asset_id, asset, command, idempotency_key):
+        from application.prose_polish import analyze_prose_readability, patch_prose_span, polish_chapter_prose
+        content = asset["content"]
+        key_seed = idempotency_key or f"{asset_id}:{asset['version']}:{command.start}:{command.end}:{command.mode}:{command.instruction}"
+        await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-span:{tenant}:{key_seed}"), "conversation")
+        novel = await self.novels.find_by_id(tenant, novel_id)
+        novel_type = getattr(novel, "novel_type", "suspense") or "suspense"
+        writer_getter = getattr(self.orchestrator, "_get_writer_llm_instance", self.orchestrator._get_llm_instance)
+        llm = writer_getter()
+        if command.start == 0 and command.end == len(content) and command.mode == "de_ai" and not command.instruction.strip():
+            before = analyze_prose_readability(content)
+            replacement = await polish_chapter_prose(llm, content, novel_type)
+            return {
+                "asset_id": asset_id, "asset_version": asset["version"], "start": 0, "end": len(content),
+                "original_span": content, "replacement_span": replacement,
+                "readability_before": before, "readability_after": analyze_prose_readability(replacement),
+            }
+        result = await patch_prose_span(llm, content, command.start, command.end, novel_type, command.mode, command.instruction)
+        return {"asset_id": asset_id, "asset_version": asset["version"], **result}
+
+    async def beats_status(self, context, novel_id):
+        tenant = str(context.tenant_id)
+        novel = await self.novels.find_by_id_with_chapters(tenant, novel_id)
+        if novel is None:
+            raise LookupError("作品不存在")
+        chapter_number = len(novel.chapters) + 1
+        key = f"beats:{tenant}:{novel_id}:{chapter_number}"
+        running = key in self._inflight and not self._inflight[key].done()
+        meta = self._inflight_meta.get(key) or {}
+        raw_pending = getattr(getattr(novel, "progress", None), "pending_beats", None)
+        plan = raw_pending if isinstance(raw_pending, dict) and raw_pending.get("chapter_number") == chapter_number else None
+        return {
+            "chapter_number": chapter_number,
+            "running": running,
+            "started_at": meta.get("started_at") if running else None,
+            "plan": plan,
+        }
 
     async def plan_next_chapter_beats(self, context, novel_id, command, idempotency_key: str | None = None):
         tenant = str(context.tenant_id)
         novel = await self.novels.find_by_id_with_chapters(tenant, novel_id)
         if novel is None:
             raise LookupError("作品不存在")
+        chapter_number = len(novel.chapters) + 1
+        key = f"beats:{tenant}:{novel_id}:{chapter_number}"
+        return await self._coalesce(
+            key, {"kind": "beats", "chapter_number": chapter_number},
+            lambda: self._run_plan_beats(context, tenant, novel_id, novel, chapter_number, command, idempotency_key),
+        )
+
+    async def _run_plan_beats(self, context, tenant, novel_id, novel, chapter_number, command, idempotency_key):
         assets = await self.repository.assets(tenant, novel_id)
         references = explicit_references(assets, command.reference_ids)
-        chapter_number = len(novel.chapters) + 1
         previous_tail = novel.chapters[-1].content[-800:] if novel.chapters else ""
         ledger = await self.story_ledger(context, novel_id)
         memory = await self.memory.get_hierarchical_context(tenant, novel_id, len(novel.chapters)) if self.memory else ""
@@ -474,22 +545,23 @@ class WorkbenchService:
         settings_parts += [f"{row['title']}：\n{row['content']}" for row in assets if row["kind"] in ACTIVE_KINDS or row in references]
         phase, target_chapters, ending_contract = _novel_phase_meta(novel)
         effective_phase = command.story_phase or phase
-        async with self.orchestrator.exclusive_operation(context, novel_id, "规划下一章场景节拍"):
-            seed = idempotency_key or f"{novel_id}:{chapter_number}:{effective_phase}:{command.guidance}"
-            await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-beats:{tenant}:{seed}"), "conversation")
-            llm = self.orchestrator._get_llm_instance()
-            return await generate_next_chapter_beats(
-                llm, novel_type=novel.novel_type, title=novel.title or "未命名作品",
-                chapter_number=chapter_number, guidance=command.guidance,
-                settings_text="\n\n".join(settings_parts), story_ledger=ledger,
-                memory_context=memory, previous_tail=previous_tail,
-                story_phase=effective_phase, total_chapters=target_chapters,
-                ending_contract=ending_contract,
-                selected_foreshadowing_ids=command.selected_foreshadowing_ids,
-            )
+        seed = idempotency_key or f"{novel_id}:{chapter_number}:{effective_phase}:{command.guidance}"
+        await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-beats:{tenant}:{seed}"), "conversation")
+        llm = self.orchestrator._get_llm_instance()
+        plan = await generate_next_chapter_beats(
+            llm, novel_type=novel.novel_type, title=novel.title or "未命名作品",
+            chapter_number=chapter_number, guidance=command.guidance,
+            settings_text="\n\n".join(settings_parts), story_ledger=ledger,
+            memory_context=memory, previous_tail=previous_tail,
+            story_phase=effective_phase, total_chapters=target_chapters,
+            ending_contract=ending_contract,
+            selected_foreshadowing_ids=command.selected_foreshadowing_ids,
+        )
+        await self._save_pending_beats(tenant, novel_id, plan)
+        return plan
 
     async def aclose(self):
-        tasks = list(self.tasks.values())
+        tasks = list(self.tasks.values()) + list(self._inflight.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

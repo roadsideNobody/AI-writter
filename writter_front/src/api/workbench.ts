@@ -10,6 +10,7 @@ import type {
   ConversationDetail,
   CreateMessageRequest,
   NextChapterBeatsResponse,
+  NextChapterBeatsStatus,
   SpanPatchRequest,
   SpanPatchResponse,
   StoryLedgerResponse,
@@ -109,6 +110,8 @@ export const workbenchApi = {
     foreshadowingId: string,
     payload: { priority?: 'major' | 'minor'; status?: 'open' | 'resolved' | 'ignored' },
   ) => data<StoryLedgerResponse>(apiClient.patch(`${path(novelId)}/foreshadowing/${encodeURIComponent(foreshadowingId)}`, payload)),
+  beatsStatus: (novelId: string, signal?: AbortSignal) =>
+    data<NextChapterBeatsStatus>(apiClient.get(`${path(novelId)}/next-chapter/beats`, { signal })),
   planNextChapterBeats: (
     novelId: string,
     payload: { guidance: string; reference_ids: string[]; selected_foreshadowing_ids?: string[]; story_phase?: StoryPhase },

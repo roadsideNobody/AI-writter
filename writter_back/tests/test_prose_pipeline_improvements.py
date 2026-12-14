@@ -385,3 +385,64 @@ def test_automated_pipeline_prompts_include_arc_and_trope_guards() -> None:
     )
     assert "弧光停滞已4章" in scene_prompt
     assert "反套话" in scene_prompt
+
+
+def _make_slow_beats_workbench():
+    import asyncio
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from application.workbench.service import WorkbenchService
+    from service.value_objects.progress import Progress
+
+    counter = {"calls": 0}
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class SlowLLM:
+        async def structured_generate(self, prompt, schema, **kwargs):
+            counter["calls"] += 1
+            started.set()
+            await release.wait()
+            return {
+                "title": "二更井声", "chapter_goal": "揭开井口纸符真相",
+                "beats": [{"location": "井口", "characters": "陈碑、老雷", "opponent_move": "夺手电", "protagonist_action": "亮残符", "dialogue_focus": "质问封井真相", "outcome": "井下传出回应"}],
+                "exit_hook": "绳索突然自己绷直了。",
+            }
+
+    novel = SimpleNamespace(
+        id=uuid4(), title="山海异录", novel_type="suspense", summary="古井异变",
+        total_outline=None, progress=Progress(total_chapters=12), chapters=[],
+    )
+    novels = SimpleNamespace(
+        find_by_id_with_chapters=lambda t, n: asyncio.sleep(0, result=novel),
+        find_by_id=lambda t, n: asyncio.sleep(0, result=novel),
+        update=lambda t, item: asyncio.sleep(0, result=setattr(novel, "progress", item.progress)),
+    )
+    repo = SimpleNamespace(assets=lambda t, n: asyncio.sleep(0, result=[]))
+    quota = SimpleNamespace(reserve=lambda *a, **k: asyncio.sleep(0))
+    orch = SimpleNamespace(_get_llm_instance=lambda: SlowLLM())
+    return WorkbenchService(repo, novels, orch, quota, None), novel, counter, started, release
+
+
+@pytest.mark.asyncio
+async def test_workbench_beats_coalesces_concurrent_requests_and_persists_pending_beats() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from application.workbench.contracts import NextChapterBeatsInput
+
+    svc, novel, counter, started, release = _make_slow_beats_workbench()
+    ctx = SimpleNamespace(tenant_id=uuid4())
+    cmd = NextChapterBeatsInput(guidance="推进古井线索")
+
+    t1 = asyncio.create_task(svc.plan_next_chapter_beats(ctx, str(novel.id), cmd))
+    await started.wait()
+    assert (await svc.beats_status(ctx, str(novel.id)))["running"] is True
+    t2 = asyncio.create_task(svc.plan_next_chapter_beats(ctx, str(novel.id), cmd))
+    release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+
+    assert counter["calls"] == 1
+    assert r1["title"] == "二更井声" and r2["title"] == "二更井声"
+    final_status = await svc.beats_status(ctx, str(novel.id))
+    assert final_status["running"] is False
+    assert final_status["plan"]["title"] == "二更井声"

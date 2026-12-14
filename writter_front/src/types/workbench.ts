@@ -238,3 +238,10 @@ export interface NextChapterBeatsResponse {
   exit_hook: string
   due_foreshadowing: StoryLedgerResponse['foreshadowing']
 }
+
+export interface NextChapterBeatsStatus {
+  chapter_number: number
+  running: boolean
+  started_at: number | null
+  plan: NextChapterBeatsResponse | null
+}

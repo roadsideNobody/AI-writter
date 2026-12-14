@@ -18,6 +18,14 @@ const QUICK_MODES: Array<{ mode: SpanPatchMode; label: string; allowWhole?: bool
   { mode: 'tighten', label: '压缩去水' },
 ]
 
+interface CachedCanvasState {
+  content: string
+  patchResult?: SpanPatchResponse
+  patching?: boolean
+}
+
+const canvasCache = new Map<string, CachedCanvasState>()
+
 function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }: {
   novelId: string
   asset: WorkbenchAsset
@@ -26,13 +34,19 @@ function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }:
   onSaved: (updated?: WorkbenchAsset) => void
 }) {
   const { message } = App.useApp()
-  const [content, setContent] = useState(asset.content)
+  const cacheKey = `${novelId}:${asset.id}:${asset.version}`
+  const cached = canvasCache.get(cacheKey)
+  const [content, setContent] = useState(cached?.content ?? asset.content)
   const [selection, setSelection] = useState<{ start: number; end: number }>({ start: 0, end: 0 })
   const [instruction, setInstruction] = useState('')
-  const [patching, setPatching] = useState(false)
+  const [patching, setPatching] = useState(Boolean(cached?.patching))
   const [saving, setSaving] = useState(false)
-  const [patchResult, setPatchResult] = useState<SpanPatchResponse>()
+  const [patchResult, setPatchResult] = useState<SpanPatchResponse | undefined>(cached?.patchResult)
   const [fontSize, setFontSize] = useState<number>(16)
+
+  useEffect(() => {
+    canvasCache.set(cacheKey, { content, patchResult, patching })
+  }, [cacheKey, content, patchResult, patching])
 
   const metrics = useMemo(() => analyzeLocalReadability(content), [content])
   const hasSelection = selection.end > selection.start
@@ -55,6 +69,7 @@ function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }:
       return
     }
     setPatching(true)
+    canvasCache.set(cacheKey, { content, patchResult, patching: true })
     try {
       const result = await workbenchApi.patchAssetSpan(novelId, asset.id, {
         expected_version: asset.version,
@@ -63,8 +78,10 @@ function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }:
         mode,
         instruction: instruction.trim(),
       })
+      canvasCache.set(cacheKey, { content, patchResult: result, patching: false })
       setPatchResult(result)
     } catch (error) {
+      canvasCache.set(cacheKey, { content, patchResult, patching: false })
       message.error(workbenchErrorMessage(error))
     } finally {
       setPatching(false)
@@ -90,6 +107,7 @@ function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }:
         content,
         expected_version: asset.version,
       })
+      canvasCache.delete(cacheKey)
       message.success('稿纸新版本已保存')
       onSaved(updated)
       if (!embedded) onClose()
@@ -98,7 +116,7 @@ function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }:
     } finally {
       setSaving(false)
     }
-  }, [asset.id, asset.kind, asset.title, asset.version, content, dirty, embedded, message, novelId, onClose, onSaved, saving])
+  }, [asset.id, asset.kind, asset.title, asset.version, cacheKey, content, dirty, embedded, message, novelId, onClose, onSaved, saving])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -119,6 +137,7 @@ function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }:
           <strong>{asset.title}</strong>
           <Tag>v{asset.version}</Tag>
           {dirty && <Tag color="warning">未保存</Tag>}
+          {patching && <Tag color="processing">AI 精修中…</Tag>}
         </div>
         <Space size={6}>
           <Tooltip title="切换正文字号">
@@ -258,7 +277,6 @@ export function DraftCanvasDrawer({ novelId, asset, onClose, onSaved }: {
     open={Boolean(asset)}
     onClose={onClose}
     size="large"
-    destroyOnHidden
   >
     {asset && <DraftCanvasBody key={`${asset.id}:${asset.version}`} novelId={novelId} asset={asset} onClose={onClose} onSaved={onSaved} />}
   </Drawer>

@@ -878,6 +878,25 @@
   color: #88817a;
 }
 
+.wizard-clues-scroll {
+  max-height: 185px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.wizard-running-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #fff9eb;
+  border: 1px solid #ead8ac;
+  color: #7c5611;
+  font-size: 12px;
+}
+
 .ledger-item p {
   margin: 4px 0 0;
   font-size: 13px;

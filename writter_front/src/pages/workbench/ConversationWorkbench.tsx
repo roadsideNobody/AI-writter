@@ -46,6 +46,7 @@ import { AppShell } from '@/components/AppShell'
 import { useAuthStore } from '@/stores/authStore'
 import type { ChapterSummary } from '@/types/novel'
 import type {
+  NextChapterBeatsResponse,
   StoryPhase,
   WorkbenchAsset,
   WorkbenchIntent,
@@ -423,7 +424,12 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const [assetDraft, setAssetDraft] = useState<AssetDraft>()
   const [composerPreset, setComposerPreset] = useState<ComposerPreset>()
   const [wizardOpen, setWizardOpen] = useState(false)
-  const [wizardGuidance, setWizardGuidance] = useState<{ key: number; text: string }>({ key: 0, text: '' })
+  const [wizardGuidance, setWizardGuidance] = useState('')
+  const [beatsPlan, setBeatsPlan] = useState<NextChapterBeatsResponse>()
+  const [beatsPlanning, setBeatsPlanning] = useState(false)
+  const [beatsStartedAt, setBeatsStartedAt] = useState<number>()
+  const [beatsElapsed, setBeatsElapsed] = useState(0)
+  const [assetActivity, setAssetActivity] = useState<string>()
   const [canvasAssetId, setCanvasAssetId] = useState<string>()
   const [publishingId, setPublishingId] = useState<string>()
   const [phaseUpdating, setPhaseUpdating] = useState(false)
@@ -432,6 +438,8 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const [streamError, setStreamError] = useState('')
   const [layout, setLayout] = useState<WorkbenchLayoutPrefs>(() => readLayoutPrefs())
   const [focusMode, setFocusMode] = useState(false)
+  const wizardOpenRef = useRef(false)
+  useEffect(() => { wizardOpenRef.current = wizardOpen }, [wizardOpen])
   const streams = useRef(new Map<string, AbortController>())
   const scopeRef = useRef('')
   const scopeKey = `${tenantId || ''}:${novelId}:${activeConversationId || ''}`
@@ -575,6 +583,89 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   }
 
   const nextChapterNumber = (overview?.chapters.length ?? 0) + 1
+  const beatsCacheKey = `inkroom.beats.${novelId}.${nextChapterNumber}`
+
+  useEffect(() => {
+    if (!beatsPlanning || !beatsStartedAt) return
+    const timer = window.setInterval(() => {
+      setBeatsElapsed(Math.max(1, Math.round((Date.now() - beatsStartedAt) / 1000)))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [beatsPlanning, beatsStartedAt])
+
+  useEffect(() => {
+    if (!overview) return
+    const controller = new AbortController()
+    let pollTimer: number | undefined
+    const syncStatus = async () => {
+      if (typeof workbenchApi.beatsStatus !== 'function') return
+      try {
+        const status = await workbenchApi.beatsStatus(novelId, controller.signal)
+        if (controller.signal.aborted || status.chapter_number !== nextChapterNumber) return
+        if (status.plan) {
+          setBeatsPlan(status.plan)
+          try { window.sessionStorage.setItem(beatsCacheKey, JSON.stringify(status.plan)) } catch { /* ignore */ }
+        }
+        if (status.running) {
+          setBeatsPlanning(true)
+          setBeatsStartedAt(status.started_at ? Math.round(status.started_at * 1000) : Date.now())
+          pollTimer = window.setTimeout(() => void syncStatus(), 2000)
+        } else {
+          setBeatsPlanning(false)
+          setBeatsStartedAt(undefined)
+        }
+      } catch { /* fallback to sessionStorage */ }
+    }
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return
+      try {
+        const raw = window.sessionStorage.getItem(beatsCacheKey)
+        if (raw) {
+          const parsed = JSON.parse(raw) as NextChapterBeatsResponse
+          if (parsed.chapter_number === nextChapterNumber) setBeatsPlan(parsed)
+        }
+      } catch { /* ignore */ }
+      void syncStatus()
+    })
+    return () => { controller.abort(); if (pollTimer) window.clearTimeout(pollTimer) }
+  }, [beatsCacheKey, nextChapterNumber, novelId, overview])
+
+  const updateBeatsPlan = useCallback((next?: NextChapterBeatsResponse) => {
+    setBeatsPlan(next)
+    try {
+      if (next) window.sessionStorage.setItem(beatsCacheKey, JSON.stringify(next))
+      else window.sessionStorage.removeItem(beatsCacheKey)
+    } catch { /* ignore */ }
+  }, [beatsCacheKey])
+
+  const requestNextChapterBeats = async ({ guidance, selectedClueIds, phase }: {
+    guidance: string
+    selectedClueIds: string[]
+    phase: StoryPhase
+  }) => {
+    if (beatsPlanning) return
+    setBeatsPlanning(true)
+    setBeatsStartedAt(Date.now())
+    setBeatsElapsed(0)
+    try {
+      const value = await workbenchApi.planNextChapterBeats(novelId, {
+        guidance,
+        reference_ids: selectedAssetIds,
+        selected_foreshadowing_ids: selectedClueIds,
+        story_phase: phase,
+      })
+      updateBeatsPlan(value)
+      if (!wizardOpenRef.current) {
+        message.success(`第 ${value.chapter_number} 章场景节拍卡已就绪，点击「写第 ${value.chapter_number} 章」即可确认`)
+      }
+    } catch (error) {
+      message.error(workbenchErrorMessage(error))
+    } finally {
+      setBeatsPlanning(false)
+      setBeatsStartedAt(undefined)
+      setBeatsElapsed(0)
+    }
+  }
 
   const publishAsChapter = async (messageId: string, content: string) => {
     setPublishingId(messageId)
@@ -628,7 +719,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   }
 
   const openWizardWithGuidance = (guidanceText = '') => {
-    setWizardGuidance({ key: Date.now(), text: guidanceText })
+    if (guidanceText) setWizardGuidance(guidanceText)
     setWizardOpen(true)
   }
 
@@ -725,8 +816,20 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
           />
         </div>
         <div className="workbench-header-right">
-          <Button type="primary" size="small" icon={<ThunderboltOutlined />} disabled={!activeConversationId}
-            onClick={() => openWizardWithGuidance('')}>写下一章</Button>
+          <Button
+            type="primary"
+            size="small"
+            icon={<ThunderboltOutlined />}
+            loading={beatsPlanning}
+            disabled={!activeConversationId}
+            onClick={() => openWizardWithGuidance('')}
+          >
+            {beatsPlanning
+              ? `节拍生成中${beatsElapsed > 0 ? ` (${beatsElapsed}s)` : ''}…`
+              : beatsPlan && beatsPlan.chapter_number === nextChapterNumber
+                ? '待确认节拍'
+                : '写下一章'}
+          </Button>
           <Tooltip title={focusMode ? '退出专注模式 (Ctrl+\\)' : '专注写作模式 (Ctrl+\\)'}>
             <Button
               size="small"
@@ -779,6 +882,9 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               nextChapterNumber={nextChapterNumber}
               loading={overviewLoading}
               disabledWrite={!activeConversationId}
+              beatsPlanning={beatsPlanning}
+              beatsElapsed={beatsElapsed}
+              hasPendingBeats={Boolean(beatsPlan && beatsPlan.chapter_number === nextChapterNumber)}
               onSelectChapter={(chapter) => {
                 setCanvasAssetId(undefined)
                 setActiveChapterId(chapter.id)
@@ -828,6 +934,15 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
               <span>AI 正在结合设定与账本创作中...</span>
               {Object.values(jobs).filter((job) => !terminalStatuses.has(job.status)).map((job) =>
                 <Button key={job.id} danger size="small" icon={<StopOutlined />} onClick={() => void stop(job)}>停止生成</Button>)}
+            </div>}
+            {beatsPlanning && !wizardOpen && <div className="active-job-bar">
+              <Spin size="small" />
+              <span>正在后台规划第 {nextChapterNumber} 章场景节拍{beatsElapsed > 0 ? `（已用 ${beatsElapsed}s）` : ''}…</span>
+              <Button size="small" type="link" onClick={() => setWizardOpen(true)}>查看进度</Button>
+            </div>}
+            {(publishingId || assetActivity) && <div className="active-job-bar">
+              <Spin size="small" />
+              <span>{assetActivity || `正在将第 ${nextChapterNumber} 章写入正式目录并更新故事记忆…`}</span>
             </div>}
             {Object.values(jobs).filter((job) => ['failed', 'stopped', 'cancelled'].includes(job.status)).map((job) =>
               <div className="failed-job-bar" key={job.id}><span>{job.error || '任务未完成'}</span>
@@ -886,22 +1001,28 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
                 setMobilePane('chat')
               }}
               onCarryToNextChapter={(guidanceText) => openWizardWithGuidance(guidanceText)}
+              onActivityChange={setAssetActivity}
             />
           </div>
         )}
       </div>
 
       <ChapterWizardDrawer
-        key={`${wizardGuidance.key}:${storyPhase}`}
         novelId={novelId}
         nextChapterNumber={nextChapterNumber}
         referenceIds={selectedAssetIds}
-        initialGuidance={wizardGuidance.text}
+        guidance={wizardGuidance}
         storyPhase={storyPhase}
+        plan={beatsPlan && beatsPlan.chapter_number === nextChapterNumber ? beatsPlan : undefined}
+        planning={beatsPlanning}
+        elapsedSec={beatsElapsed}
         open={wizardOpen}
         disabled={!activeConversationId}
         onClose={() => setWizardOpen(false)}
+        onGuidanceChange={setWizardGuidance}
         onPhaseChange={(phase) => void updateStoryPhase(phase)}
+        onPlanChange={updateBeatsPlan}
+        onRequestBeats={requestNextChapterBeats}
         onGenerate={(compiledPrompt) => send(compiledPrompt, 'write')}
       />
     </main>
