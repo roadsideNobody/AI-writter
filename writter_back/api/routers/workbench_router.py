@@ -11,7 +11,15 @@ from pydantic import BaseModel, Field
 from api.dependencies import get_tenant_context
 from api.generation_policy import ensure_generation_enabled
 from application.errors import WorkflowBusyError
-from application.workbench.contracts import AdoptInput, AssetEdit, AssetInput, MessageInput, WorkbenchConflict
+from application.workbench.contracts import (
+    AdoptInput,
+    AssetEdit,
+    AssetInput,
+    MessageInput,
+    NextChapterBeatsInput,
+    SpanPatchInput,
+    WorkbenchConflict,
+)
 from application.workbench.service import legacy_sources
 from config import settings
 from infrastructure.database.workbench_repository import TERMINAL
@@ -179,6 +187,36 @@ async def adopt(novel_id: UUID, asset_id: UUID, command: AdoptInput, request: Re
     from application.checkpoint_reconciliation import reconcile_pending_checkpoint
     result["checkpoint_status"] = await reconcile_pending_checkpoint(service.novels, service.orchestrator, context, str(novel_id))
     return result
+
+
+@router.get("/story-ledger")
+async def story_ledger(novel_id: UUID, context=Depends(get_tenant_context), service=Depends(get_workbench)):
+    return await invoke(service.story_ledger(context, str(novel_id)))
+
+
+@router.post("/next-chapter/beats")
+async def next_chapter_beats(
+    novel_id: UUID,
+    command: NextChapterBeatsInput,
+    key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
+    context=Depends(get_tenant_context),
+    service=Depends(get_workbench),
+):
+    allow_generation()
+    return await invoke(service.plan_next_chapter_beats(context, str(novel_id), command, key))
+
+
+@router.post("/assets/{asset_id}/patch-span")
+async def patch_span(
+    novel_id: UUID,
+    asset_id: UUID,
+    command: SpanPatchInput,
+    key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
+    context=Depends(get_tenant_context),
+    service=Depends(get_workbench),
+):
+    allow_generation()
+    return await invoke(service.patch_span(context, str(novel_id), str(asset_id), command, key))
 
 
 @router.get("/search")

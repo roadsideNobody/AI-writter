@@ -22,6 +22,21 @@ def chunk_text(content: str) -> list[dict]:
     return chunks
 
 
+def expand_query_with_aliases(query: str, alias_groups: list[list[str]]) -> str:
+    """Expand character nicknames/roles in query to canonical names for better recall."""
+    if not query or not alias_groups:
+        return query
+    lowered = unicodedata.normalize("NFKC", query).casefold()
+    extras: list[str] = []
+    for group in alias_groups:
+        cleaned = [term.strip() for term in group if term and len(term.strip()) > 1]
+        if any(unicodedata.normalize("NFKC", term).casefold() in lowered for term in cleaned):
+            extras.extend(term for term in cleaned if unicodedata.normalize("NFKC", term).casefold() not in lowered)
+    if not extras:
+        return query
+    return query + " " + " ".join(list(dict.fromkeys(extras))[:12])
+
+
 def query_terms(query: str) -> list[str]:
     normalized = unicodedata.normalize("NFKC", query).casefold()
     parts = re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", normalized)

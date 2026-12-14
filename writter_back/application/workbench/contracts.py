@@ -54,3 +54,19 @@ class AdoptInput(Contract):
     chapter_index: int | None = Field(default=None, ge=0, le=199)
     target_chapter_id: UUID | None = None
     expected_chapter_version: int | None = Field(default=None, ge=1)
+
+
+SpanPatchMode = Literal["de_ai", "dialogue", "conflict", "tighten", "custom"]
+
+
+class SpanPatchInput(Contract):
+    expected_version: int = Field(ge=1)
+    start: int = Field(ge=0, le=100000)
+    end: int = Field(ge=1, le=100000)
+    mode: SpanPatchMode = "custom"
+    instruction: str = Field(default="", max_length=2000)
+
+
+class NextChapterBeatsInput(Contract):
+    guidance: str = Field(default="", max_length=2000)
+    reference_ids: list[UUID] = Field(default_factory=list, max_length=20)

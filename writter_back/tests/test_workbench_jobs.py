@@ -79,6 +79,56 @@ async def test_job_stream_persists_reply_and_completes():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("intent", [
+    "write", "continue", "rewrite", "discuss", "setting", "outline", "review",
+])
+async def test_job_delivers_shared_prose_guidance_without_another_model_call(
+    intent, tmp_path, monkeypatch,
+):
+    from application.prompts.template_loader import settings
+
+    templates = tmp_path / "chapter"
+    templates.mkdir()
+    (templates / "system.txt").write_text(
+        "本书写作要求：$novel_type，人物对白口语化。", encoding="utf-8",
+    )
+    (templates / "prose_quality_v1.txt").write_text(
+        "中文生成约束：指代清楚，动作和对象相符。", encoding="utf-8",
+    )
+    monkeypatch.setattr(settings, "PROMPT_ROOT", str(tmp_path))
+    service, repo, quota, context = make_service()
+    repo.value["intent"] = intent
+    repo.value["request"]["intent"] = intent
+    repo.value["request"]["text"] = "接着雨停之后的情节写"
+    repo.value["snapshot"].update(
+        novel_type="romance", context="钥匙已交给陈宁。",
+    )
+    requests = []
+
+    class Provider:
+        async def stream_text(self, prompt, *, system_prompt):
+            requests.append((prompt, system_prompt))
+            yield "雨停了。"
+            yield "陈宁拿着钥匙推开门。"
+
+    service.orchestrator.model = Provider()
+    await service.run_job(context, str(uuid4()), repo.value["id"])
+
+    assert repo.value["status"] == "completed"
+    assert repo.value["content"] == "雨停了。陈宁拿着钥匙推开门。"
+    assert len(requests) == 1
+    prompt, system = requests[0]
+    assert "接着雨停之后的情节写" in prompt
+    assert "钥匙已交给陈宁。" in prompt
+    if intent in {"write", "continue", "rewrite"}:
+        assert "中文生成约束：指代清楚，动作和对象相符。" in system
+        assert "本书写作要求：romance，人物对白口语化。" in system
+    else:
+        assert "中文生成约束：" not in system
+    assert len(quota.operations) == 1
+
+
+@pytest.mark.asyncio
 async def test_oversized_reply_stops_and_preserves_asset_sized_partial():
     service, repo, quota, context = make_service()
     class OversizedModel:

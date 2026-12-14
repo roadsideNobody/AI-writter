@@ -9,6 +9,10 @@ import type {
   AssetMutationRequest,
   ConversationDetail,
   CreateMessageRequest,
+  NextChapterBeatsResponse,
+  SpanPatchRequest,
+  SpanPatchResponse,
+  StoryLedgerResponse,
   WorkbenchAsset,
   WorkbenchConversation,
   WorkbenchJob,
@@ -86,6 +90,25 @@ export const workbenchApi = {
     data<WorkbenchAsset>(apiClient.post(`${path(novelId)}/assets/${assetId}/review`, { expected_version: expectedVersion }, { timeout: 600_000 })),
   adoptAsset: (novelId: string, assetId: string, payload: AdoptionRequest) =>
     data<AdoptionReceipt>(apiClient.post(`${path(novelId)}/assets/${assetId}/adopt`, payload, { timeout: 600_000 })),
+  patchAssetSpan: (
+    novelId: string,
+    assetId: string,
+    payload: SpanPatchRequest,
+    idempotencyKey = createIdempotencyKey(),
+  ) => data<SpanPatchResponse>(apiClient.post(`${path(novelId)}/assets/${assetId}/patch-span`, payload, {
+    headers: { 'Idempotency-Key': idempotencyKey },
+    timeout: 600_000,
+  })),
+  storyLedger: (novelId: string, signal?: AbortSignal) =>
+    data<StoryLedgerResponse>(apiClient.get(`${path(novelId)}/story-ledger`, { signal })),
+  planNextChapterBeats: (
+    novelId: string,
+    payload: { guidance: string; reference_ids: string[] },
+    idempotencyKey = createIdempotencyKey(),
+  ) => data<NextChapterBeatsResponse>(apiClient.post(`${path(novelId)}/next-chapter/beats`, payload, {
+    headers: { 'Idempotency-Key': idempotencyKey },
+    timeout: 600_000,
+  })),
   search: (novelId: string, query: string, beforeChapter?: number) =>
     data<WorkbenchSearchResponse>(apiClient.get(`${path(novelId)}/search`, {
       params: { q: query, ...(beforeChapter == null ? {} : { before_chapter: beforeChapter }) },

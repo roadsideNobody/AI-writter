@@ -11,7 +11,7 @@ const { api, novelApi } = vi.hoisted(() => ({
     overview: vi.fn(), createConversation: vi.fn(), conversation: vi.fn(), renameConversation: vi.fn(),
     createMessage: vi.fn(), job: vi.fn(), stopJob: vi.fn(), retryJob: vi.fn(), streamJob: vi.fn(),
     createAsset: vi.fn(), updateAsset: vi.fn(), assetVersions: vi.fn(), copyAsset: vi.fn(),
-    reviewAsset: vi.fn(), adoptAsset: vi.fn(), search: vi.fn(), reindex: vi.fn(),
+    reviewAsset: vi.fn(), adoptAsset: vi.fn(), patchAssetSpan: vi.fn(), storyLedger: vi.fn(), planNextChapterBeats: vi.fn(), search: vi.fn(), reindex: vi.fn(),
   },
   novelApi: { list: vi.fn() },
 }))
@@ -241,5 +241,104 @@ describe('conversation workbench', () => {
     expect(screen.getByText('偏移 120-248')).toBeInTheDocument()
     fireEvent.click(screen.getByText('查看上次未完成内容（1）'))
     expect(screen.getByText('上一次保留的未完成回复。')).toBeInTheDocument()
+  })
+
+  it('prefills targeted rewrite from review issue and offers quick chapter draft save', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [{
+      id: 'message-2', conversation_id: conversation.id, role: 'assistant', content: '站台灯光忽明忽暗。',
+      status: 'completed', intent: 'write', sources: [], job_id: 'job-write', created_at: '2026-10-13T08:02:00Z',
+    }] })
+    api.job.mockResolvedValue({ ...completedJob, id: 'job-write', message_id: 'message-2', intent: 'write', content: '站台灯光忽明忽暗。' })
+    api.createMessage.mockResolvedValue({ ...completedJob, id: 'job-repair', status: 'queued', content: '' })
+    api.streamJob.mockResolvedValue({ ...completedJob, id: 'job-repair', status: 'completed', content: '已修复站台方位。' })
+
+    mount()
+
+    expect(await screen.findByRole('button', { name: /存为第 2 章草稿/ })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '查看审阅结果' }))
+    fireEvent.click(screen.getByRole('button', { name: '按此建议修复' }))
+
+    const input = screen.getByRole('textbox', { name: '对话内容' }) as HTMLTextAreaElement
+    expect(input.value).toContain('站台空间关系可以更清楚')
+    expect(input.value).toContain('补一处方位锚点')
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+
+    await waitFor(() => expect(api.createMessage).toHaveBeenCalledWith(
+      'novel-1', conversation.id,
+      expect.objectContaining({ intent: 'rewrite', reference_ids: ['asset-1'] }),
+      expect.any(String),
+    ))
+  })
+
+  it('opens draft canvas for De-AI span polish and shows live story ledger tab', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.patchAssetSpan.mockResolvedValue({
+      asset_id: 'asset-1', asset_version: 2, start: 0, end: 7,
+      original_span: '雨夜的旧车站。', replacement_span: '“车不等人。”她拽住他的袖口。',
+      readability_before: { word_count: 7, dialogue_count: 0, dialogue_ratio: 0, first_dialogue_offset: -1, longest_dialogue_gap: 7, cliche_hits: [], cliche_total: 0, warnings: [] },
+      readability_after: { word_count: 14, dialogue_count: 1, dialogue_ratio: 42.9, first_dialogue_offset: 0, longest_dialogue_gap: 8, cliche_hits: [], cliche_total: 0, warnings: [] },
+    })
+    api.updateAsset.mockResolvedValue({ ...chapterAsset, version: 3, content: '“车不等人。”她拽住他的袖口。' })
+    api.storyLedger.mockResolvedValue({
+      chapter_count: 3, updated_through_chapter: 3, timeline: { current_time: '凌晨两点半' },
+      locations: [], characters: [{ name: '汤寒光', goal: '守住失物盒', unknown_to_character: ['雨衣人真实姓名'] }],
+      open_conflicts: [{ id: 'c1', description: '门外雨衣人索要手机' }],
+      foreshadowing: [{ id: 'f1', description: '残缺便签落款', introduced_chapter: 1, target_chapter: 5, status: 'open', due_soon: true }],
+      revealed_secrets: [], unrevealed_secrets: [],
+    })
+
+    mount()
+
+    fireEvent.click(await screen.findByRole('button', { name: '稿纸精修' }))
+    expect(await screen.findByLabelText('网文可读性体检')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /去 AI 味提节奏/ }))
+    expect(await screen.findByText('“车不等人。”她拽住他的袖口。')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /接受替换/ }))
+    fireEvent.click(screen.getByRole('button', { name: /保存新版本/ }))
+    await waitFor(() => expect(api.updateAsset).toHaveBeenCalledWith('novel-1', 'asset-1', expect.objectContaining({
+      expected_version: 2, content: '“车不等人。”她拽住他的袖口。',
+    })))
+
+    fireEvent.click(screen.getByText('故事账本'))
+    expect(await screen.findByText('即将到期')).toBeInTheDocument()
+    expect(screen.getByText('残缺便签落款')).toBeInTheDocument()
+    expect(screen.getByText(/雨衣人真实姓名/)).toBeInTheDocument()
+  })
+
+  it('runs the 3-step next-chapter beats wizard and sends compiled write prompt', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.planNextChapterBeats.mockResolvedValue({
+      chapter_number: 2, title: '推门进来的雨衣人', chapter_goal: '反套出对方漏洞',
+      beats: [{
+        location: '收银台', characters: '汤寒光、雨衣人',
+        opponent_move: '亮出假凭证索要手机', protagonist_action: '故意报错颜色试探',
+        dialogue_focus: '围绕凭证真伪针锋相对', outcome: '对方露馅强抢',
+      }],
+      exit_hook: '锁屏手机突然响起，来电人竟是自己。',
+      due_foreshadowing: [{ description: '便签缺页', due_soon: true }],
+    })
+    api.createMessage.mockResolvedValue({ ...completedJob, id: 'job-beats', intent: 'write', status: 'queued', content: '' })
+    api.streamJob.mockResolvedValue({ ...completedJob, id: 'job-beats', intent: 'write', status: 'completed', content: '自动门叮咚一声开了。' })
+
+    mount()
+
+    fireEvent.click(await screen.findByRole('button', { name: /写下一章/ }))
+    await userEvent.type(screen.getByRole('textbox', { name: '本章核心想法' }), '雨衣人进门对峙')
+    fireEvent.click(screen.getByRole('button', { name: /生成第 2 章场景节拍卡/ }))
+    expect(await screen.findByDisplayValue('推门进来的雨衣人')).toBeInTheDocument()
+    expect(screen.getByText(/便签缺页/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /确认节拍并生成正文/ }))
+
+    await waitFor(() => expect(api.createMessage).toHaveBeenCalledWith(
+      'novel-1', conversation.id,
+      expect.objectContaining({
+        intent: 'write',
+        text: expect.stringContaining('推门进来的雨衣人'),
+      }),
+      expect.any(String),
+    ))
   })
 })

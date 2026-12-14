@@ -142,3 +142,81 @@ export interface AdoptionReceipt {
   asset_version: number
   review_status: string
 }
+
+export type SpanPatchMode = 'de_ai' | 'dialogue' | 'conflict' | 'tighten' | 'custom'
+
+export interface ReadabilityMetrics {
+  word_count: number
+  dialogue_count: number
+  dialogue_ratio: number
+  first_dialogue_offset: number
+  longest_dialogue_gap: number
+  cliche_hits: Array<{ phrase: string; count: number }>
+  cliche_total: number
+  warnings: string[]
+}
+
+export interface SpanPatchRequest {
+  expected_version: number
+  start: number
+  end: number
+  mode: SpanPatchMode
+  instruction?: string
+}
+
+export interface SpanPatchResponse {
+  asset_id: string
+  asset_version: number
+  start: number
+  end: number
+  original_span: string
+  replacement_span: string
+  readability_before: ReadabilityMetrics
+  readability_after: ReadabilityMetrics
+}
+
+export interface StoryLedgerResponse {
+  chapter_count: number
+  updated_through_chapter: number
+  timeline: { current_time?: string; elapsed?: string; sequence_notes?: string[] }
+  locations: Array<{ character?: string; location?: string; since_chapter?: number }>
+  characters: Array<{
+    name?: string
+    physical_state?: string
+    emotional_state?: string
+    goal?: string
+    knowledge?: string[]
+    unknown_to_character?: string[]
+    inventory?: string[]
+    relationships?: string[]
+  }>
+  open_conflicts: Array<{ id?: string; description?: string; introduced_chapter?: number; status?: string }>
+  foreshadowing: Array<{
+    id?: string
+    description?: string
+    introduced_chapter?: number
+    target_chapter?: number | null
+    status?: string
+    due_soon?: boolean
+  }>
+  revealed_secrets: string[]
+  unrevealed_secrets: string[]
+}
+
+export interface ChapterBeatCard {
+  location: string
+  characters: string
+  opponent_move: string
+  protagonist_action: string
+  dialogue_focus: string
+  outcome: string
+}
+
+export interface NextChapterBeatsResponse {
+  chapter_number: number
+  title: string
+  chapter_goal: string
+  beats: ChapterBeatCard[]
+  exit_hook: string
+  due_foreshadowing: StoryLedgerResponse['foreshadowing']
+}

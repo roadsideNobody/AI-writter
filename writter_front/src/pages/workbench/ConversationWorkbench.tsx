@@ -11,6 +11,7 @@ import {
   SaveOutlined,
   SendOutlined,
   StopOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons'
 import {
   Alert,
@@ -38,6 +39,7 @@ import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
 import { AppShell } from '@/components/AppShell'
 import { useAuthStore } from '@/stores/authStore'
 import type {
+  WorkbenchAsset,
   WorkbenchIntent,
   WorkbenchJob,
   WorkbenchMessage,
@@ -45,6 +47,7 @@ import type {
   WorkbenchSource,
 } from '@/types/workbench'
 import { AssetWorkspace, type AssetDraft } from './AssetWorkspace'
+import { ChapterWizardDrawer } from './ChapterWizardDrawer'
 import './workbench.css'
 
 const intentOptions: Array<{ value: WorkbenchIntent; label: string }> = [
@@ -80,9 +83,18 @@ function ReplySourcesDrawer({ sources, open, onClose }: {
   </Drawer>
 }
 
-function MessageCard({ message, job, onSave }: {
+const proseIntents = new Set<string>(['write', 'continue', 'rewrite'])
+
+interface ComposerPreset {
+  id: number
+  intent: WorkbenchIntent
+  text: string
+}
+
+function MessageCard({ message, job, nextChapterNumber, onSave }: {
   message: WorkbenchMessage
   job?: WorkbenchJob
+  nextChapterNumber: number
   onSave: (draft: AssetDraft) => void
 }) {
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -117,6 +129,10 @@ function MessageCard({ message, job, onSave }: {
     {assistant && (content || sources.length > 0) && <footer>
       {sources.length > 0 && <Button type="text" size="small" icon={<LinkOutlined />} aria-label={`查看来源 ${sources.length}`}
         onClick={() => setSourcesOpen(true)}>查看来源 ({sources.length})</Button>}
+      {content && message.intent && proseIntents.has(message.intent) && <Button type="link" size="small" icon={<SaveOutlined />}
+        onClick={() => onSave({
+          content, sourceMessageId: message.id, title: `第 ${nextChapterNumber} 章草稿`, kind: 'chapter',
+        })}>存为第 {nextChapterNumber} 章草稿</Button>}
       {content && <Button type="text" size="small" icon={<SaveOutlined />} onClick={() => onSave({
         content, sourceMessageId: message.id, title: '对话摘录',
       })}>保存全文</Button>}
@@ -158,14 +174,15 @@ function ConversationList({ overview, activeId, loading, onSelect, onCreate, onR
   </aside>
 }
 
-function ConversationComposer({ disabled, assetsCount, chapters, onSend }: {
+function ConversationComposer({ disabled, assetsCount, chapters, preset, onSend }: {
   disabled: boolean
   assetsCount: number
   chapters: WorkbenchOverview['chapters']
+  preset?: ComposerPreset
   onSend: (text: string, intent: WorkbenchIntent, targetChapterId?: string) => Promise<boolean>
 }) {
-  const [text, setText] = useState('')
-  const [intent, setIntent] = useState<WorkbenchIntent>('discuss')
+  const [text, setText] = useState(preset?.text ?? '')
+  const [intent, setIntent] = useState<WorkbenchIntent>(preset?.intent ?? 'discuss')
   const [chapterId, setChapterId] = useState<string>()
   const [sending, setSending] = useState(false)
   const needsChapter = ['continue', 'rewrite', 'review'].includes(intent)
@@ -216,6 +233,8 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const [conversationLoading, setConversationLoading] = useState(false)
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
   const [assetDraft, setAssetDraft] = useState<AssetDraft>()
+  const [composerPreset, setComposerPreset] = useState<ComposerPreset>()
+  const [wizardOpen, setWizardOpen] = useState(false)
   const [mobilePane, setMobilePane] = useState<'sessions' | 'chat' | 'assets'>('chat')
   const [streamError, setStreamError] = useState('')
   const streams = useRef(new Map<string, AbortController>())
@@ -343,6 +362,20 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     } catch (error) { message.error(workbenchErrorMessage(error)) }
   }
 
+  const repairIssue = (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => {
+    setSelectedAssetIds((current) => current.includes(asset.id) ? current : [...current, asset.id])
+    const lines = [
+      `请仅针对以下审阅问题定向修改《${asset.title}》，保留其余段落和已确认硬事实不变：`,
+      `问题：${issue.description || '局部质量问题'}`,
+      ...(issue.evidence ? [`原文片段：${issue.evidence}`] : []),
+      ...(issue.suggestion ? [`修改建议：${issue.suggestion}`] : []),
+    ]
+    setComposerPreset({ id: Date.now(), intent: 'rewrite', text: lines.join('\n') })
+    setMobilePane('chat')
+    message.info('已带入审阅问题并勾选对应草稿，点击发送即可修复')
+  }
+
+  const nextChapterNumber = (overview?.chapters.length ?? 0) + 1
   const jobsByMessage = useMemo(() => Object.fromEntries(Object.values(jobs).map((job) => [job.message_id, job])), [jobs])
   const pendingJobs = Object.values(jobs).filter((job) => !messages.some((item) => item.id === job.message_id))
   if (fatalError) return <AppShell><Result status="error" title="工作台无法加载" subTitle={fatalError}
@@ -356,7 +389,12 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
       <header className="workbench-header">
         <Link to="/"><Button type="text" aria-label="返回书架" icon={<ArrowLeftOutlined />} /></Link>
         <div><span>{overview.novel.novel_type}</span><h1>{overview.novel.title || '未命名作品'}</h1></div>
-        <Space><Tag>{overview.chapters.length} 章</Tag><Link to={`/novels/${novelId}/studio`}><Button icon={<BookOutlined />}>原工作台</Button></Link></Space>
+        <Space>
+          <Tag>{overview.chapters.length} 章</Tag>
+          <Button type="primary" size="small" icon={<ThunderboltOutlined />} disabled={!activeConversationId}
+            onClick={() => setWizardOpen(true)}>写下一章</Button>
+          <Link to={`/novels/${novelId}/studio`}><Button icon={<BookOutlined />}>原工作台</Button></Link>
+        </Space>
       </header>
       <Segmented className="workbench-mobile-tabs" block value={mobilePane} onChange={setMobilePane} options={[
         { value: 'sessions', label: <span><MessageOutlined />会话</span> },
@@ -372,8 +410,8 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
           <div className="message-list" aria-live="polite">
             {conversationLoading ? <Skeleton active paragraph={{ rows: 8 }} /> : !activeConversationId ? <Empty description="新建一个会话开始创作" />
               : messages.length || pendingJobs.length ? <>
-                {messages.map((item) => <MessageCard key={item.id} message={item} job={jobsByMessage[item.id]} onSave={setAssetDraft} />)}
-                {pendingJobs.map((job) => <MessageCard key={job.id} job={job} onSave={setAssetDraft} message={{
+                {messages.map((item) => <MessageCard key={item.id} message={item} job={jobsByMessage[item.id]} nextChapterNumber={nextChapterNumber} onSave={setAssetDraft} />)}
+                {pendingJobs.map((job) => <MessageCard key={job.id} job={job} nextChapterNumber={nextChapterNumber} onSave={setAssetDraft} message={{
                   id: job.message_id, conversation_id: job.conversation_id, role: 'assistant', content: job.content,
                   status: job.status, intent: job.intent, sources: job.sources, job_id: job.id, created_at: job.created_at,
                 }} />)}
@@ -386,12 +424,21 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
           {Object.values(jobs).filter((job) => ['failed', 'stopped', 'cancelled'].includes(job.status)).map((job) =>
             <div className="failed-job-bar" key={job.id}><span>{job.error || '任务未完成'}</span>
               <Button size="small" icon={<RedoOutlined />} onClick={() => void retry(job)}>重试任务</Button></div>)}
-          <ConversationComposer disabled={!activeConversationId} assetsCount={selectedAssetIds.length} chapters={overview.chapters} onSend={send} />
+          <ConversationComposer key={composerPreset?.id ?? 0} disabled={!activeConversationId} assetsCount={selectedAssetIds.length} chapters={overview.chapters} preset={composerPreset} onSend={send} />
         </section>
         <div className={mobilePane === 'assets' ? 'mobile-active' : ''}><AssetWorkspace novelId={novelId} assets={overview.assets}
           legacySources={overview.legacy_sources || []} chapters={overview.chapters} selectedIds={selectedAssetIds} draft={assetDraft} onDraftConsumed={() => setAssetDraft(undefined)}
-          onSelectionChange={setSelectedAssetIds} onChanged={() => void loadOverview()} /></div>
+          onSelectionChange={setSelectedAssetIds} onChanged={() => void loadOverview()} onRepairIssue={repairIssue} /></div>
       </div>
+      <ChapterWizardDrawer
+        novelId={novelId}
+        nextChapterNumber={nextChapterNumber}
+        referenceIds={selectedAssetIds}
+        open={wizardOpen}
+        disabled={!activeConversationId}
+        onClose={() => setWizardOpen(false)}
+        onGenerate={(compiledPrompt) => send(compiledPrompt, 'write')}
+      />
     </main>
   </AppShell>
 }

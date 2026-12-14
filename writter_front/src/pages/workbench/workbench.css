@@ -127,3 +127,46 @@
   .simple-create-actions { align-items: stretch; flex-direction: column-reverse; }
   .simple-create-actions .ant-btn { width: 100%; }
 }
+
+
+.span-diff-box {
+  border: 1px solid var(--border-color, #e5e7eb);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--surface-subtle, #fafafa);
+}
+
+.span-diff-old,
+.span-diff-new {
+  padding: 8px 10px;
+  border-radius: 6px;
+  margin-bottom: 8px;
+}
+
+.span-diff-old {
+  background: rgba(239, 68, 68, 0.08);
+  border-left: 3px solid #ef4444;
+}
+
+.span-diff-new {
+  background: rgba(16, 185, 129, 0.09);
+  border-left: 3px solid #10b981;
+}
+
+.span-diff-old p,
+.span-diff-new p {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+}
+
+.ledger-item {
+  border: 1px solid var(--border-color, #e5e7eb);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-top: 8px;
+}
+
+.ledger-item p {
+  margin: 4px 0 0;
+  font-size: 13px;
+}

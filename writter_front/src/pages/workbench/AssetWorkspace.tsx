@@ -10,6 +10,7 @@ import {
   MoreOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons'
 import {
   Alert,
@@ -25,6 +26,7 @@ import {
   List,
   Modal,
   Radio,
+  Segmented,
   Select,
   Tag,
   Tooltip,
@@ -39,6 +41,8 @@ import type {
   WorkbenchAssetKind,
   WorkbenchSource,
 } from '@/types/workbench'
+import { DraftCanvasDrawer } from './DraftCanvasDrawer'
+import { StoryLedgerPanel } from './StoryLedgerPanel'
 
 export interface AssetDraft {
   content: string
@@ -217,7 +221,11 @@ function SourceDrawer({ sources, available, open, onClose }: { sources: Workbenc
   </Drawer>
 }
 
-function ReviewDrawer({ asset, onClose }: { asset?: WorkbenchAsset; onClose: () => void }) {
+function ReviewDrawer({ asset, onClose, onRepairIssue }: {
+  asset?: WorkbenchAsset
+  onClose: () => void
+  onRepairIssue?: (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => void
+}) {
   const review = asset?.review
   const decision = review?.gate.decision === 'pass' ? '通过' : review?.gate.decision || '待处理'
   return <Drawer title="章节审阅结果" open={Boolean(asset)} onClose={onClose} size="large">
@@ -229,12 +237,15 @@ function ReviewDrawer({ asset, onClose }: { asset?: WorkbenchAsset; onClose: () 
         <div><Tag color={issue.severity === 'high' ? 'error' : issue.severity === 'medium' ? 'warning' : 'default'}>{issue.severity || 'issue'}</Tag>
           <strong>{issue.description || '未命名问题'}</strong></div>
         {issue.evidence && <p>{issue.evidence}</p>}{issue.suggestion && <small>{issue.suggestion}</small>}
+        {asset && onRepairIssue && <div style={{ marginTop: 8 }}>
+          <Button size="small" type="primary" ghost onClick={() => { onRepairIssue(asset, issue); onClose() }}>按此建议修复</Button>
+        </div>}
       </article>) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有发现问题" />}</section>
     </div> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无审阅结果" />}
   </Drawer>
 }
 
-export function AssetWorkspace({ novelId, assets, legacySources, chapters, selectedIds, draft, onDraftConsumed, onSelectionChange, onChanged }: {
+export function AssetWorkspace({ novelId, assets, legacySources, chapters, selectedIds, draft, onDraftConsumed, onSelectionChange, onChanged, onRepairIssue }: {
   novelId: string
   assets: WorkbenchAsset[]
   legacySources: WorkbenchSource[]
@@ -244,6 +255,7 @@ export function AssetWorkspace({ novelId, assets, legacySources, chapters, selec
   onDraftConsumed: () => void
   onSelectionChange: (ids: string[]) => void
   onChanged: () => void
+  onRepairIssue?: (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => void
 }) {
   const { message } = App.useApp()
   const [editorDraft, setEditorDraft] = useState<AssetDraft>()
@@ -254,7 +266,9 @@ export function AssetWorkspace({ novelId, assets, legacySources, chapters, selec
   const [novels, setNovels] = useState<NovelResponse[]>([])
   const [copyTarget, setCopyTarget] = useState<string>()
   const [adopting, setAdopting] = useState<WorkbenchAsset>()
+  const [polishing, setPolishing] = useState<WorkbenchAsset>()
   const [reviewDetails, setReviewDetails] = useState<WorkbenchAsset>()
+  const [activeTab, setActiveTab] = useState<'assets' | 'ledger'>('assets')
   const [sources, setSources] = useState<WorkbenchSource[]>([])
   const [sourceOpen, setSourceOpen] = useState(false)
   const [searchAvailable, setSearchAvailable] = useState(true)
@@ -310,6 +324,9 @@ export function AssetWorkspace({ novelId, assets, legacySources, chapters, selec
           <Tooltip title="新建资产"><Button aria-label="新建资产" icon={<FileAddOutlined />} onClick={() => setEditorDraft({ content: '' })} /></Tooltip>
         </div>
       </header>
+      <Segmented block size="small" value={activeTab} onChange={(value) => setActiveTab(value as 'assets' | 'ledger')}
+        options={[{ value: 'assets', label: '资产库' }, { value: 'ledger', label: '故事账本' }]} />
+      {activeTab === 'ledger' ? <div className="asset-list"><StoryLedgerPanel novelId={novelId} /></div> : <>
       <Input.Search aria-label="检索来源" placeholder="检索设定与已采用章节" enterButton={<FileSearchOutlined />}
         loading={searching} onSearch={(value) => void search(value)} />
       <div className="asset-list" aria-live="polite">
@@ -324,6 +341,7 @@ export function AssetWorkspace({ novelId, assets, legacySources, chapters, selec
             { key: 'copy', icon: <CopyOutlined />, label: '复制到其他作品', onClick: () => void openCopy(asset) },
           ] }}><Button type="text" aria-label={`管理资产 ${asset.title}`} icon={<MoreOutlined />} /></Dropdown>
           {asset.kind === 'chapter' && <div className="asset-chapter-actions">
+            <Button size="small" aria-label="稿纸精修" icon={<ThunderboltOutlined />} onClick={() => setPolishing(asset)}>稿纸精修</Button>
             {asset.review && <Button size="small" aria-label="查看审阅结果" onClick={() => setReviewDetails(asset)}>审阅结果</Button>}
             <Button size="small" aria-label="审阅章节草稿" loading={reviewingId === asset.id} disabled={Boolean(reviewingId)}
               icon={<SafetyCertificateOutlined />} onClick={() => void review(asset)}>审阅</Button>
@@ -341,6 +359,7 @@ export function AssetWorkspace({ novelId, assets, legacySources, chapters, selec
           </article>)}
         </section>}
       </div>
+      </>}
     </aside>
     <AssetEditor novelId={novelId} draft={editorDraft || draft} editing={editing}
       onClose={() => { setEditorDraft(undefined); setEditing(undefined); if (draft) onDraftConsumed() }} onSaved={onChanged} />
@@ -356,7 +375,8 @@ export function AssetWorkspace({ novelId, assets, legacySources, chapters, selec
       {!novels.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有其他作品" />}
     </Modal>
     <AdoptionDialog novelId={novelId} asset={adopting} chapters={chapters} onClose={() => setAdopting(undefined)} onAdopted={onChanged} />
-    <ReviewDrawer asset={reviewDetails} onClose={() => setReviewDetails(undefined)} />
+    <DraftCanvasDrawer novelId={novelId} asset={polishing} onClose={() => setPolishing(undefined)} onSaved={onChanged} />
+    <ReviewDrawer asset={reviewDetails} onClose={() => setReviewDetails(undefined)} onRepairIssue={onRepairIssue} />
     <SourceDrawer sources={sources} available={searchAvailable} open={sourceOpen} onClose={() => setSourceOpen(false)} />
   </>
 }

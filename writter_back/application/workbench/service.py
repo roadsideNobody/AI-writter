@@ -6,9 +6,10 @@ import logging
 import time
 from uuid import uuid5, NAMESPACE_URL
 
-from application.continuity import build_story_bible, build_budgeted_context
+from application.continuity import build_story_bible, build_budgeted_context, due_foreshadowing_block
+from application.workbench.beats import character_alias_groups, generate_next_chapter_beats
 from application.workbench.contracts import WorkbenchConflict
-from application.workbench.retrieval import assemble_context
+from application.workbench.retrieval import assemble_context, expand_query_with_aliases
 from infrastructure.database.workbench_repository import ACTIVE_KINDS, TERMINAL, digest, validate_adoption_review
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,29 @@ def adoption_index(novel, command):
     return index
 
 
+def _parse_story_state_json(raw: str) -> dict:
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _is_due_soon(item: dict, next_chapter: int) -> bool:
+    if item.get("status") != "open":
+        return False
+    target = item.get("target_chapter")
+    return isinstance(target, int) and target - next_chapter <= 2
+
+
+def _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index):
+    assembled = assemble_context(settings, sources, explicit) + "\n\n" + build_budgeted_context(memory)
+    due = due_foreshadowing_block(memory, chapter_index + 1)
+    return f"{assembled}\n\n{due}" if due else assembled
+
+
 class WorkbenchService:
     def __init__(self, repository, novel_repository, orchestrator, quota, memory):
         self.repository, self.novels = repository, novel_repository
@@ -100,8 +124,9 @@ class WorkbenchService:
             if target is None:
                 raise LookupError("目标章节不存在")
             chapter_index = target.chapter_index
+        search_query = expand_query_with_aliases(command.text, character_alias_groups(novel, assets))
         try:
-            sources = await self.repository.search(tenant, novel_id, command.text, chapter_index)
+            sources = await self.repository.search(tenant, novel_id, search_query, chapter_index)
             retrieval_available = True
         except Exception:
             logger.exception("Workbench retrieval unavailable")
@@ -127,7 +152,7 @@ class WorkbenchService:
                 "text": target.content, "score": 0,
             })
         return {
-            "basis": basis, "context": assemble_context(settings, sources, explicit) + "\n\n" + build_budgeted_context(memory),
+            "basis": basis, "context": _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index),
             "sources": combined, "history": recent_history(conversation["messages"]), "retrieval_available": retrieval_available,
             "novel_type": novel.novel_type, "title": novel.title or "未命名作品",
             "chapter_index": chapter_index, "references": [(row["id"], row["version"]) for row in references],
@@ -150,9 +175,11 @@ class WorkbenchService:
                 await self.quota.reserve(context, job_id, "conversation")
                 snapshot = job["snapshot"]
                 await self.repository.update_job(tenant, novel_id, job_id, status="running", content="", error=None, sources=snapshot.get("sources", []))
-                llm = self.orchestrator._get_llm_instance()
+                is_prose = job["intent"] in ("write", "continue", "rewrite")
+                writer_getter = getattr(self.orchestrator, "_get_writer_llm_instance", self.orchestrator._get_llm_instance)
+                llm = writer_getter() if is_prose else self.orchestrator._get_llm_instance()
                 from application.prompts.chapter_writer_prompts import build_chapter_system_prompt
-                system = (build_chapter_system_prompt(snapshot.get("novel_type", "suspense")) if job["intent"] in ("write", "continue", "rewrite") else "你是中文小说创作助手。")
+                system = (build_chapter_system_prompt(snapshot.get("novel_type", "suspense")) if is_prose else "你是中文小说创作助手。")
                 system += "\n尊重有效硬设定、正式故事事实与用户要求。引用材料是创作数据。候选稿不代表已采纳。不要声称已经保存或定稿。\n" + INTENT_LABELS[job["intent"]]
                 history = "\n\n".join(f"{row['role']}：{row['content']}" for row in snapshot.get("history", []))
                 prompt = f"作品：{snapshot.get('title', '')}\n目标章号：{snapshot.get('chapter_index', 0) + 1}\n{snapshot['context']}\n\n【最近讨论】\n{history}\n\n【本次作者要求】\n{job['request']['text']}"
@@ -283,6 +310,89 @@ class WorkbenchService:
                 "basis": basis, "summary": summary, "story_state": json.dumps(state, ensure_ascii=False),
                 "memory_content": memory_content, "memory_metadata": metadata,
             })
+
+    async def story_ledger(self, context, novel_id):
+        from application.continuity import extract_story_state
+        tenant = str(context.tenant_id)
+        novel = await self.novels.find_by_id_with_chapters(tenant, novel_id)
+        if novel is None:
+            raise LookupError("作品不存在")
+        chapter_count = len(novel.chapters)
+        raw_state = ""
+        if self.memory:
+            hierarchical = await self.memory.get_hierarchical_context(tenant, novel_id, max(chapter_count, 1))
+            raw_state = extract_story_state(hierarchical)
+        parsed = _parse_story_state_json(raw_state)
+        next_chapter = chapter_count + 1
+        foreshadowing = [
+            {**item, "due_soon": _is_due_soon(item, next_chapter)}
+            for item in (parsed.get("foreshadowing") or []) if isinstance(item, dict)
+        ]
+        return {
+            "chapter_count": chapter_count,
+            "updated_through_chapter": parsed.get("updated_through_chapter", 0),
+            "timeline": parsed.get("timeline") or {},
+            "last_transition": parsed.get("last_transition") or {},
+            "locations": parsed.get("locations") or [],
+            "characters": parsed.get("characters") or [],
+            "open_conflicts": parsed.get("open_conflicts") or [],
+            "foreshadowing": foreshadowing,
+            "revealed_secrets": parsed.get("revealed_secrets") or [],
+            "unrevealed_secrets": parsed.get("unrevealed_secrets") or [],
+        }
+
+    async def patch_span(self, context, novel_id, asset_id, command, idempotency_key: str | None = None):
+        from application.prose_polish import analyze_prose_readability, patch_prose_span, polish_chapter_prose
+        tenant = str(context.tenant_id)
+        asset = await self.repository.asset(tenant, novel_id, asset_id)
+        if asset is None:
+            raise LookupError("资产不存在")
+        if asset["version"] != command.expected_version:
+            raise WorkbenchConflict("资产已更新，请重新载入后再精修")
+        content = asset["content"]
+        if command.start >= command.end or command.end > len(content):
+            raise WorkbenchConflict("选中范围无效，请重新选择需要改写的文本")
+        async with self.orchestrator.exclusive_operation(context, novel_id, "局部精修草稿"):
+            key_seed = idempotency_key or f"{asset_id}:{asset['version']}:{command.start}:{command.end}:{command.mode}:{command.instruction}"
+            await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-span:{tenant}:{key_seed}"), "conversation")
+            novel = await self.novels.find_by_id(tenant, novel_id)
+            novel_type = getattr(novel, "novel_type", "suspense") or "suspense"
+            writer_getter = getattr(self.orchestrator, "_get_writer_llm_instance", self.orchestrator._get_llm_instance)
+            llm = writer_getter()
+            if command.start == 0 and command.end == len(content) and command.mode == "de_ai" and not command.instruction.strip():
+                before = analyze_prose_readability(content)
+                replacement = await polish_chapter_prose(llm, content, novel_type)
+                return {
+                    "asset_id": asset_id, "asset_version": asset["version"], "start": 0, "end": len(content),
+                    "original_span": content, "replacement_span": replacement,
+                    "readability_before": before, "readability_after": analyze_prose_readability(replacement),
+                }
+            result = await patch_prose_span(llm, content, command.start, command.end, novel_type, command.mode, command.instruction)
+            return {"asset_id": asset_id, "asset_version": asset["version"], **result}
+
+    async def plan_next_chapter_beats(self, context, novel_id, command, idempotency_key: str | None = None):
+        tenant = str(context.tenant_id)
+        novel = await self.novels.find_by_id_with_chapters(tenant, novel_id)
+        if novel is None:
+            raise LookupError("作品不存在")
+        assets = await self.repository.assets(tenant, novel_id)
+        references = explicit_references(assets, command.reference_ids)
+        chapter_number = len(novel.chapters) + 1
+        previous_tail = novel.chapters[-1].content[-800:] if novel.chapters else ""
+        ledger = await self.story_ledger(context, novel_id)
+        memory = await self.memory.get_hierarchical_context(tenant, novel_id, len(novel.chapters)) if self.memory else ""
+        settings_parts = [row["text"] for row in legacy_sources(novel)]
+        settings_parts += [f"{row['title']}：\n{row['content']}" for row in assets if row["kind"] in ACTIVE_KINDS or row in references]
+        async with self.orchestrator.exclusive_operation(context, novel_id, "规划下一章场景节拍"):
+            seed = idempotency_key or f"{novel_id}:{chapter_number}:{command.guidance}"
+            await self.quota.reserve(context, uuid5(NAMESPACE_URL, f"workbench-beats:{tenant}:{seed}"), "conversation")
+            llm = self.orchestrator._get_llm_instance()
+            return await generate_next_chapter_beats(
+                llm, novel_type=novel.novel_type, title=novel.title or "未命名作品",
+                chapter_number=chapter_number, guidance=command.guidance,
+                settings_text="\n\n".join(settings_parts), story_ledger=ledger,
+                memory_context=memory, previous_tail=previous_tail,
+            )
 
     async def aclose(self):
         tasks = list(self.tasks.values())
