@@ -1,5 +1,5 @@
-import { App, Button, Empty, Input, Progress, Segmented, Skeleton } from 'antd'
-import { CheckOutlined, DeleteOutlined, EditOutlined, PlusOutlined, SearchOutlined, SelectOutlined } from '@ant-design/icons'
+import { App, Button, Empty, Input, Popover, Progress, Segmented, Skeleton } from 'antd'
+import { CheckOutlined, DeleteOutlined, EditOutlined, PlusOutlined, SearchOutlined, SelectOutlined, SettingOutlined } from '@ant-design/icons'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { AppShell } from '@/components/AppShell'
@@ -75,16 +75,27 @@ export default function BookShelf() {
         <section className="shelf-intro">
           <div>
             <h1>作品管理</h1>
-            <p>我的作品{!loading && !loadError ? ` · 共 ${novels.length} 部` : ''}</p>
+            <p>
+              我的作品{!loading && !loadError ? ` · 共 ${novels.length} 部 · 默认进入对话创作工作台` : ''}
+            </p>
           </div>
-          <div className="shelf-controls">
-            <label>新任务默认模式</label>
-            <Segmented
-              value={autoMode ? 'auto' : 'manual'}
-              onChange={(value) => setAutoMode(value === 'auto')}
-              options={[{ label: '逐步确认', value: 'manual' }, { label: '自动推进', value: 'auto' }]}
-            />
-          </div>
+          <Popover
+            trigger="click"
+            placement="bottomRight"
+            title="旧工作台默认执行模式"
+            content={(
+              <div className="shelf-controls">
+                <label>仅影响原自动流程工作台的新任务</label>
+                <Segmented
+                  value={autoMode ? 'auto' : 'manual'}
+                  onChange={(value) => setAutoMode(value === 'auto')}
+                  options={[{ label: '逐步确认', value: 'manual' }, { label: '自动推进', value: 'auto' }]}
+                />
+              </div>
+            )}
+          >
+            <Button type="text" icon={<SettingOutlined />}>旧工作台偏好</Button>
+          </Popover>
         </section>
 
         <div className="shelf-toolbar">

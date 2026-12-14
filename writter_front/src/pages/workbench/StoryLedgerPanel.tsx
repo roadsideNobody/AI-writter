@@ -1,10 +1,13 @@
-import { ReloadOutlined } from '@ant-design/icons'
+import { ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons'
 import { Alert, Button, Empty, Skeleton, Space, Tag } from 'antd'
 import { useCallback, useEffect, useState } from 'react'
 import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
 import type { StoryLedgerResponse } from '@/types/workbench'
 
-export function StoryLedgerPanel({ novelId }: { novelId: string }) {
+export function StoryLedgerPanel({ novelId, onCarryToNextChapter }: {
+  novelId: string
+  onCarryToNextChapter?: (guidance: string) => void
+}) {
   const [ledger, setLedger] = useState<StoryLedgerResponse>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -52,13 +55,25 @@ export function StoryLedgerPanel({ novelId }: { novelId: string }) {
     {ledger.foreshadowing.length > 0 && <section style={{ marginBottom: 12 }}>
       <strong>伏笔账本</strong>
       {ledger.foreshadowing.map((item, idx) => <article key={item.id || idx} className="ledger-item">
-        <Space size={4} wrap>
-          <Tag color={item.due_soon ? 'error' : item.status === 'resolved' ? 'success' : 'warning'}>
-            {item.due_soon ? '即将到期' : item.status === 'resolved' ? '已回收' : '待回收'}
-          </Tag>
-          {item.introduced_chapter && <small>第{item.introduced_chapter}章埋设</small>}
-          {item.target_chapter && <small>预计第{item.target_chapter}章回收</small>}
-        </Space>
+        <div className="ledger-item-head">
+          <Space size={4} wrap>
+            <Tag color={item.due_soon ? 'error' : item.status === 'resolved' ? 'success' : 'warning'}>
+              {item.due_soon ? '即将到期' : item.status === 'resolved' ? '已回收' : '待回收'}
+            </Tag>
+            {item.introduced_chapter && <small>第{item.introduced_chapter}章埋设</small>}
+            {item.target_chapter && <small>预计第{item.target_chapter}章回收</small>}
+          </Space>
+          {onCarryToNextChapter && item.status !== 'resolved' && (
+            <Button
+              size="small"
+              type="link"
+              icon={<ThunderboltOutlined />}
+              onClick={() => onCarryToNextChapter(`请在本章自然推进并回收伏笔：${item.description}`)}
+            >
+              带入下一章
+            </Button>
+          )}
+        </div>
         <p>{item.description}</p>
       </article>)}
     </section>}

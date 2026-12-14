@@ -1,6 +1,12 @@
-import { CheckOutlined, CloseOutlined, SaveOutlined, ThunderboltOutlined } from '@ant-design/icons'
-import { Alert, App, Button, Drawer, Input, Space, Tag } from 'antd'
-import { useMemo, useState, type SyntheticEvent } from 'react'
+import {
+  CheckOutlined,
+  CloseOutlined,
+  FontSizeOutlined,
+  SaveOutlined,
+  ThunderboltOutlined,
+} from '@ant-design/icons'
+import { Alert, App, Button, Drawer, Input, Space, Tag, Tooltip } from 'antd'
+import { useCallback, useEffect, useMemo, useState, type SyntheticEvent } from 'react'
 import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
 import type { SpanPatchMode, SpanPatchResponse, WorkbenchAsset } from '@/types/workbench'
 import { analyzeLocalReadability } from './readability'
@@ -12,11 +18,12 @@ const QUICK_MODES: Array<{ mode: SpanPatchMode; label: string; allowWhole?: bool
   { mode: 'tighten', label: '压缩去水' },
 ]
 
-function DraftCanvasBody({ novelId, asset, onClose, onSaved }: {
+function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }: {
   novelId: string
   asset: WorkbenchAsset
+  embedded?: boolean
   onClose: () => void
-  onSaved: () => void
+  onSaved: (updated?: WorkbenchAsset) => void
 }) {
   const { message } = App.useApp()
   const [content, setContent] = useState(asset.content)
@@ -25,6 +32,7 @@ function DraftCanvasBody({ novelId, asset, onClose, onSaved }: {
   const [patching, setPatching] = useState(false)
   const [saving, setSaving] = useState(false)
   const [patchResult, setPatchResult] = useState<SpanPatchResponse>()
+  const [fontSize, setFontSize] = useState<number>(16)
 
   const metrics = useMemo(() => analyzeLocalReadability(content), [content])
   const hasSelection = selection.end > selection.start
@@ -69,32 +77,80 @@ function DraftCanvasBody({ novelId, asset, onClose, onSaved }: {
     setContent(next)
     setPatchResult(undefined)
     setSelection({ start: patchResult.start, end: patchResult.start + patchResult.replacement_span.length })
-    message.success('已替换选中段落，点击“保存新版本”即可落库')
+    message.success('已替换选中段落，按 Ctrl+S 或点击“保存新版本”落库')
   }
 
-  const saveVersion = async () => {
-    if (!content.trim()) return
+  const saveVersion = useCallback(async () => {
+    if (!content.trim() || !dirty || saving) return
     setSaving(true)
     try {
-      await workbenchApi.updateAsset(novelId, asset.id, {
+      const updated = await workbenchApi.updateAsset(novelId, asset.id, {
         title: asset.title,
         kind: asset.kind,
         content,
         expected_version: asset.version,
       })
       message.success('稿纸新版本已保存')
-      onSaved()
-      onClose()
+      onSaved(updated)
+      if (!embedded) onClose()
     } catch (error) {
       message.error(workbenchErrorMessage(error))
     } finally {
       setSaving(false)
     }
-  }
+  }, [asset.id, asset.kind, asset.title, asset.version, content, dirty, embedded, message, novelId, onClose, onSaved, saving])
 
-  return <div className="draft-canvas">
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault()
+        void saveVersion()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [saveVersion])
+
+  return <div className={`draft-canvas${embedded ? ' draft-canvas-embedded' : ''}`}>
+    {embedded && (
+      <header className="draft-canvas-header">
+        <div className="draft-canvas-title">
+          <span>CANVAS</span>
+          <strong>{asset.title}</strong>
+          <Tag>v{asset.version}</Tag>
+          {dirty && <Tag color="warning">未保存</Tag>}
+        </div>
+        <Space size={6}>
+          <Tooltip title="切换正文字号">
+            <Button
+              size="small"
+              type="text"
+              aria-label="切换正文字号"
+              icon={<FontSizeOutlined />}
+              onClick={() => setFontSize((size) => (size >= 18 ? 15 : size + 1))}
+            >
+              {fontSize}px
+            </Button>
+          </Tooltip>
+          <Button
+            size="small"
+            type="primary"
+            icon={<SaveOutlined />}
+            loading={saving}
+            disabled={!dirty}
+            onClick={() => void saveVersion()}
+          >
+            保存新版本
+          </Button>
+          <Tooltip title="关闭分屏稿纸">
+            <Button size="small" type="text" aria-label="关闭稿纸" icon={<CloseOutlined />} onClick={onClose} />
+          </Tooltip>
+        </Space>
+      </header>
+    )}
+
     <section className="readability-bar" aria-label="网文可读性体检">
-      <Space wrap>
+      <Space wrap size={[6, 6]}>
         <Tag>总字数 {metrics.word_count}</Tag>
         <Tag color={metrics.dialogue_count === 0 && metrics.word_count >= 500 ? 'warning' : 'success'}>
           对话 {metrics.dialogue_count} 句 ({metrics.dialogue_ratio}%)
@@ -103,7 +159,7 @@ function DraftCanvasBody({ novelId, asset, onClose, onSaved }: {
           AI 套话 {metrics.cliche_total} 处
         </Tag>
         <Tag color={hasSelection ? 'processing' : 'default'}>
-          {hasSelection ? `已选中 ${selection.end - selection.start} 字 (${selection.start}-${selection.end})` : '未选中段落'}
+          {hasSelection ? `已选中 ${selection.end - selection.start} 字 (${selection.start}-${selection.end})` : '划选正文可局部精修'}
         </Tag>
       </Space>
       {metrics.warnings.length > 0 && <Alert
@@ -114,8 +170,8 @@ function DraftCanvasBody({ novelId, asset, onClose, onSaved }: {
       />}
     </section>
 
-    <section className="canvas-actions" style={{ marginTop: 12 }}>
-      <Space wrap>
+    <section className="canvas-actions">
+      <Space wrap size={[6, 6]}>
         {QUICK_MODES.map((item) => <Button
           key={item.mode}
           size="small"
@@ -125,19 +181,21 @@ function DraftCanvasBody({ novelId, asset, onClose, onSaved }: {
           onClick={() => void runPatch(item.mode, item.allowWhole)}
         >{item.label}</Button>)}
       </Space>
-      <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+      <div className="canvas-instruction-row">
         <Input
+          size="small"
           aria-label="局部改写指令"
           value={instruction}
           onChange={(event) => setInstruction(event.target.value)}
-          placeholder="可选：输入针对选中段落的自定义修改要求（如：让反派语气更逼人）"
+          placeholder="可选：针对选中段落输入具体修改要求（如：让反派语气更逼人）"
+          onPressEnter={() => { if (hasSelection && !patching) void runPatch('custom') }}
         />
-        <Button type="primary" loading={patching} disabled={patching || !hasSelection}
+        <Button size="small" type="primary" loading={patching} disabled={patching || !hasSelection}
           onClick={() => void runPatch('custom')}>改写选中段</Button>
       </div>
     </section>
 
-    {patchResult && <section className="span-diff-box" aria-label="局部改写对比" style={{ marginTop: 12 }}>
+    {patchResult && <section className="span-diff-box" aria-label="局部改写对比">
       <div className="span-diff-old"><strong>原文片段</strong><p>{patchResult.original_span}</p></div>
       <div className="span-diff-new"><strong>建议改写</strong><p>{patchResult.replacement_span}</p></div>
       <Space style={{ marginTop: 8 }}>
@@ -146,22 +204,47 @@ function DraftCanvasBody({ novelId, asset, onClose, onSaved }: {
       </Space>
     </section>}
 
-    <Input.TextArea
-      aria-label="精修稿纸正文"
-      value={content}
-      onChange={(event) => setContent(event.target.value)}
-      onSelect={handleSelect}
-      rows={16}
-      style={{ marginTop: 12, fontFamily: 'inherit', lineHeight: 1.8 }}
-    />
+    <div className="draft-canvas-editor-wrap">
+      <Input.TextArea
+        aria-label="精修稿纸正文"
+        className="draft-canvas-textarea"
+        value={content}
+        onChange={(event) => setContent(event.target.value)}
+        onSelect={handleSelect}
+        rows={embedded ? undefined : 16}
+        style={{ fontSize }}
+      />
+    </div>
 
-    <footer style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
-      <Button onClick={onClose}>关闭</Button>
-      <Button type="primary" icon={<SaveOutlined />} loading={saving} disabled={!dirty} onClick={() => void saveVersion()}>
-        保存新版本
-      </Button>
-    </footer>
+    {!embedded && (
+      <footer className="draft-canvas-footer">
+        <Button onClick={onClose}>关闭</Button>
+        <Button type="primary" icon={<SaveOutlined />} loading={saving} disabled={!dirty} onClick={() => void saveVersion()}>
+          保存新版本
+        </Button>
+      </footer>
+    )}
   </div>
+}
+
+export function DraftCanvasPanel({ novelId, asset, onClose, onSaved }: {
+  novelId: string
+  asset: WorkbenchAsset
+  onClose: () => void
+  onSaved: (updated?: WorkbenchAsset) => void
+}) {
+  return (
+    <section className="workbench-canvas-pane" aria-label="分屏精修稿纸">
+      <DraftCanvasBody
+        key={`${asset.id}:${asset.version}`}
+        novelId={novelId}
+        asset={asset}
+        embedded
+        onClose={onClose}
+        onSaved={onSaved}
+      />
+    </section>
+  )
 }
 
 export function DraftCanvasDrawer({ novelId, asset, onClose, onSaved }: {

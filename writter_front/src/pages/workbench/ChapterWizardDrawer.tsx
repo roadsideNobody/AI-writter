@@ -21,17 +21,27 @@ function compileBeatsPrompt(plan: NextChapterBeatsResponse): string {
   ].join('\n\n')
 }
 
-export function ChapterWizardDrawer({ novelId, nextChapterNumber, referenceIds, open, disabled, onClose, onGenerate }: {
+export function ChapterWizardDrawer({
+  novelId,
+  nextChapterNumber,
+  referenceIds,
+  initialGuidance,
+  open,
+  disabled,
+  onClose,
+  onGenerate,
+}: {
   novelId: string
   nextChapterNumber: number
   referenceIds: string[]
+  initialGuidance?: string
   open: boolean
   disabled: boolean
   onClose: () => void
   onGenerate: (compiledPrompt: string) => Promise<boolean>
 }) {
   const { message } = App.useApp()
-  const [guidance, setGuidance] = useState('')
+  const [guidance, setGuidance] = useState(initialGuidance || '')
   const [planning, setPlanning] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [plan, setPlan] = useState<NextChapterBeatsResponse>()
@@ -123,10 +133,16 @@ export function ChapterWizardDrawer({ novelId, nextChapterNumber, referenceIds, 
         title={`已自动纳入 ${plan.due_foreshadowing.length} 条临期伏笔：${plan.due_foreshadowing.map((item) => item.description).join('；')}`}
       />}
       <Space orientation="vertical" style={{ width: '100%' }} size={12}>
-        <Input aria-label="章节标题" addonBefore="章节名" value={plan.title}
-          onChange={(event) => setPlan({ ...plan, title: event.target.value })} />
-        <Input aria-label="本章目标" addonBefore="本章目标" value={plan.chapter_goal}
-          onChange={(event) => setPlan({ ...plan, chapter_goal: event.target.value })} />
+        <label className="wizard-field">
+          <span>章节名</span>
+          <Input aria-label="章节标题" value={plan.title}
+            onChange={(event) => setPlan({ ...plan, title: event.target.value })} />
+        </label>
+        <label className="wizard-field">
+          <span>本章目标</span>
+          <Input aria-label="本章目标" value={plan.chapter_goal}
+            onChange={(event) => setPlan({ ...plan, chapter_goal: event.target.value })} />
+        </label>
 
         {plan.beats.map((beat, idx) => <Card
           key={idx}
@@ -135,14 +151,14 @@ export function ChapterWizardDrawer({ novelId, nextChapterNumber, referenceIds, 
           extra={plan.beats.length > 1 && <Button type="text" danger size="small" icon={<DeleteOutlined />}
             aria-label={`删除场次 ${idx + 1}`} onClick={() => removeBeat(idx)} />}
         >
-          <Space orientation="vertical" style={{ width: '100%' }} size={6}>
-            <Input size="small" addonBefore="地点" value={beat.location} onChange={(e) => updateBeat(idx, 'location', e.target.value)} />
-            <Input size="small" addonBefore="人物" value={beat.characters} onChange={(e) => updateBeat(idx, 'characters', e.target.value)} />
-            <Input size="small" addonBefore="对手出招" value={beat.opponent_move} onChange={(e) => updateBeat(idx, 'opponent_move', e.target.value)} />
-            <Input size="small" addonBefore="主角应对" value={beat.protagonist_action} onChange={(e) => updateBeat(idx, 'protagonist_action', e.target.value)} />
-            <Input size="small" addonBefore="对白焦点" value={beat.dialogue_focus} onChange={(e) => updateBeat(idx, 'dialogue_focus', e.target.value)} />
-            <Input size="small" addonBefore="局面变化" value={beat.outcome} onChange={(e) => updateBeat(idx, 'outcome', e.target.value)} />
-          </Space>
+          <div className="wizard-beat-grid">
+            <label className="wizard-field"><span>地点</span><Input size="small" value={beat.location} onChange={(e) => updateBeat(idx, 'location', e.target.value)} /></label>
+            <label className="wizard-field"><span>人物</span><Input size="small" value={beat.characters} onChange={(e) => updateBeat(idx, 'characters', e.target.value)} /></label>
+            <label className="wizard-field full"><span>对手出招</span><Input size="small" value={beat.opponent_move} onChange={(e) => updateBeat(idx, 'opponent_move', e.target.value)} /></label>
+            <label className="wizard-field full"><span>主角应对</span><Input size="small" value={beat.protagonist_action} onChange={(e) => updateBeat(idx, 'protagonist_action', e.target.value)} /></label>
+            <label className="wizard-field full"><span>对白焦点</span><Input size="small" value={beat.dialogue_focus} onChange={(e) => updateBeat(idx, 'dialogue_focus', e.target.value)} /></label>
+            <label className="wizard-field full"><span>局面变化</span><Input size="small" value={beat.outcome} onChange={(e) => updateBeat(idx, 'outcome', e.target.value)} /></label>
+          </div>
         </Card>)}
 
         <Button size="small" type="dashed" icon={<PlusOutlined />} onClick={addBeat}>新增场次节拍</Button>

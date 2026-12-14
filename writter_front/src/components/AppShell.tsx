@@ -151,7 +151,7 @@ function TenantConsole({ tenants, currentTenantId, onChange, minimal }: TenantCo
 }
 
 /** 应用框架可选接收页面离开前的确认逻辑。 */
-export function AppShell({ children, onBeforeNavigate, minimal = false }: PropsWithChildren<{ onBeforeNavigate?: NavigationGuard; minimal?: boolean }>) {
+export function AppShell({ children, onBeforeNavigate, minimal = false, hideHeader = false }: PropsWithChildren<{ onBeforeNavigate?: NavigationGuard; minimal?: boolean; hideHeader?: boolean }>) {
   const navigate = useNavigate()
   const { pathname } = useLocation()
   const inStudio = /^\/novels\/(?!new(?:\/|$))[^/]+/.test(pathname)
@@ -178,8 +178,8 @@ export function AppShell({ children, onBeforeNavigate, minimal = false }: PropsW
   }
 
   return (
-    <div className={`app-shell${minimal ? ' app-shell-minimal' : ''}`}>
-      <header className="app-header">
+    <div className={`app-shell${minimal ? ' app-shell-minimal' : ''}${hideHeader ? ' app-shell-headless' : ''}`}>
+      {!hideHeader && <header className="app-header">
         <GuardedNavLink to="/" guard={onBeforeNavigate} className="brand" ariaLabel="返回书架">
           <span className="brand-mark"><BookOutlined /></span>
           <span><strong>墨间</strong><small>作家工作台</small></span>
@@ -193,9 +193,9 @@ export function AppShell({ children, onBeforeNavigate, minimal = false }: PropsW
           onLogout={logout}
           minimal={minimal}
         />
-      </header>
-      <div className={`workspace-layout${inStudio || minimal ? ' workspace-layout-editor' : ''}`}>
-        {!inStudio && !minimal && <WorkspaceNavigation guard={onBeforeNavigate} role={tenant?.role} isPlatformAdmin={user?.is_platform_admin} />}
+      </header>}
+      <div className={`workspace-layout${inStudio || minimal || hideHeader ? ' workspace-layout-editor' : ''}`}>
+        {!inStudio && !minimal && !hideHeader && <WorkspaceNavigation guard={onBeforeNavigate} role={tenant?.role} isPlatformAdmin={user?.is_platform_admin} />}
         <main className="workspace-main">{children}</main>
       </div>
     </div>

@@ -364,4 +364,50 @@ describe('conversation workbench', () => {
       expected_version: 2, content: '初版旧车站草稿。',
     })))
   })
+
+  it('supports slash commands, focus mode, night mode, and carrying ledger foreshadowing to chapter wizard', async () => {
+    window.localStorage.clear()
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.createMessage.mockResolvedValue({ ...completedJob, id: 'job-slash', intent: 'write', status: 'queued', content: '' })
+    api.streamJob.mockResolvedValue({ ...completedJob, id: 'job-slash', intent: 'write', status: 'completed', content: '站台灯灭了。' })
+    api.storyLedger.mockResolvedValue({
+      chapter_count: 1, updated_through_chapter: 1, timeline: { current_time: '雨夜' },
+      locations: [], characters: [], open_conflicts: [],
+      foreshadowing: [{ id: 'f1', description: '失踪的检票员怀表', introduced_chapter: 1, target_chapter: 2, status: 'open', due_soon: true }],
+      revealed_secrets: [], unrevealed_secrets: [],
+    })
+
+    mount()
+
+    expect(await screen.findByText(/1\. 立核心设定与人物卡/)).toBeInTheDocument()
+
+    // Focus mode hides both sidebars; toggling back restores them
+    fireEvent.click(screen.getByRole('button', { name: '专注写作模式' }))
+    expect(screen.queryByLabelText('创作会话')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('作品资产')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '专注写作模式' }))
+    expect(screen.getByLabelText('作品资产')).toBeInTheDocument()
+
+    // Night mode toggle updates workbench class
+    fireEvent.click(screen.getByRole('button', { name: '切换夜间护眼模式' }))
+    expect(document.querySelector('.conversation-workbench.workbench-night')).not.toBeNull()
+
+    // Carry open foreshadowing directly into 3-step chapter wizard
+    fireEvent.click(screen.getByText('故事账本'))
+    fireEvent.click(await screen.findByRole('button', { name: /带入下一章/ }))
+    const guidanceBox = await screen.findByRole('textbox', { name: '本章核心想法' }) as HTMLTextAreaElement
+    expect(guidanceBox.value).toContain('失踪的检票员怀表')
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+
+    // Slash command switches intent and strips prefix cleanly
+    const input = screen.getByRole('textbox', { name: '对话内容' })
+    await userEvent.type(input, '/write 雨夜进站')
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => expect(api.createMessage).toHaveBeenCalledWith(
+      'novel-1', conversation.id,
+      { text: '雨夜进站', intent: 'write', reference_ids: [] },
+      expect.any(String),
+    ))
+  })
 })
