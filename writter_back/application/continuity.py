@@ -76,7 +76,7 @@ def _state_transition_lines(parsed: dict[str, Any]) -> list[str]:
     return ["【此刻定格现场（严禁空间瞬移）】", *lines] if lines else []
 
 
-def _state_character_lines(parsed: dict[str, Any]) -> list[str]:
+def _state_character_lines(parsed: dict[str, Any], include_voice: bool = True) -> list[str]:
     loc_map = {
         str(item.get("character") or "").strip(): str(item.get("location") or "").strip()
         for item in (parsed.get("locations") or [])
@@ -103,6 +103,8 @@ def _state_character_lines(parsed: dict[str, Any]) -> list[str]:
             parts.append(f"弧光={str(char['arc_stage'])[:35]}")
         if char.get("core_belief"):
             parts.append(f"执念={str(char['core_belief'])[:35]}")
+        if include_voice and char.get("voice_style"):
+            parts.append(f"口吻={str(char['voice_style'])[:40]}")
         lines.append(f"- {name}：" + "｜".join(parts))
     for name, loc in loc_map.items():
         if name not in seen and loc:
@@ -122,7 +124,7 @@ def _state_open_items(items: Any, label: str, limit: int = 6) -> list[str]:
     return [f"【{label}】", *lines] if lines else []
 
 
-def project_story_state(raw_state: str, budget: int) -> str:
+def project_story_state(raw_state: str, budget: int, *, include_voice: bool = True) -> str:
     """Project S-layer JSON by priority so physical locations and props are never amputated."""
     clean = str(raw_state or "").strip()
     if not clean or budget <= 0:
@@ -135,19 +137,23 @@ def project_story_state(raw_state: str, budget: int) -> str:
         return compact_text(clean, budget)
     sections = [
         *_state_transition_lines(parsed),
-        *_state_character_lines(parsed),
+        *_state_character_lines(parsed, include_voice),
         *_state_open_items(parsed.get("open_conflicts"), "当前未解冲突", 5),
         *_state_open_items(parsed.get("foreshadowing"), "待回收伏笔", 5),
     ]
     projected = "\n".join(sections).strip()
     if not projected:
+        # The dedicated romance block renders this separately, even for sparse ledgers.
+        if "relationship_state" in parsed:
+            parsed.pop("relationship_state")
+            clean = json.dumps(parsed, ensure_ascii=False) if parsed else ""
         return compact_text(clean, budget)
     if len(projected) <= budget:
         return projected
     return compact_text(projected, budget, tail_ratio=0.15)
 
 
-def build_budgeted_context(memory_context: str, max_chars: int = 3200) -> str:
+def build_budgeted_context(memory_context: str, max_chars: int = 3200, *, include_voice: bool = True) -> str:
     """Build a section-aware context without dropping all trailing memory layers."""
     sections = split_memory_sections(memory_context)
     present = [name for name in _SECTION_ORDER if sections.get(name)]
@@ -159,7 +165,10 @@ def build_budgeted_context(memory_context: str, max_chars: int = 3200) -> str:
     parts: list[str] = []
     for name in present:
         budget = max(180, int(max_chars * weights[name] / total_weight))
-        body = project_story_state(sections[name], budget) if name == "S层故事状态" else compact_text(sections[name], budget)
+        if name == "S层故事状态":
+            body = project_story_state(sections[name], budget, include_voice=include_voice)
+        else:
+            body = compact_text(sections[name], budget)
         parts.append(f"<{name}>\n{body}")
     return "\n\n".join(parts)
 

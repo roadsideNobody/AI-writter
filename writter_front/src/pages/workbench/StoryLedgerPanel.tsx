@@ -4,6 +4,14 @@ import { useCallback, useEffect, useState } from 'react'
 import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
 import type { StoryLedgerResponse } from '@/types/workbench'
 
+function relationshipDetails(state: StoryLedgerResponse['relationship_state']) {
+  const fields = [
+    ['关系阶段', state?.stage], ['当前拉扯', state?.tension_source],
+    ['最近心动', state?.last_warm_moment], ['未说出口', state?.unspoken_feelings],
+  ] as const
+  return fields.filter(([, value]) => typeof value === 'string' && value.trim())
+}
+
 export function StoryLedgerPanel({ novelId, onCarryToNextChapter }: {
   novelId: string
   onCarryToNextChapter?: (guidance: string) => void
@@ -56,7 +64,8 @@ export function StoryLedgerPanel({ novelId, onCarryToNextChapter }: {
   if (!ledger) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无故事账本" />
 
   const patterns = ledger.recent_narrative_patterns || []
-  const hasData = Boolean(
+  const relationship = relationshipDetails(ledger.relationship_state)
+  const hasData = Boolean(relationship.length ||
     ledger.characters.length || ledger.open_conflicts.length || ledger.foreshadowing.length || ledger.timeline.current_time || patterns.length,
   )
   if (!hasData) {
@@ -71,6 +80,13 @@ export function StoryLedgerPanel({ novelId, onCarryToNextChapter }: {
       </Space>
       <Button size="small" type="text" icon={<ReloadOutlined />} onClick={() => void load()}>刷新</Button>
     </div>
+
+    {relationship.length > 0 && <section style={{ marginBottom: 12 }}>
+      <strong>感情温度计</strong>
+      <article className="ledger-item">
+        {relationship.map(([label, value]) => <p key={label}>{label}：{value}</p>)}
+      </article>
+    </section>}
 
     {ledger.foreshadowing.length > 0 && <section style={{ marginBottom: 12 }}>
       <strong>伏笔账本</strong>
@@ -144,6 +160,7 @@ export function StoryLedgerPanel({ novelId, onCarryToNextChapter }: {
           </Space>
         </div>
         {char.core_belief && <p>执念：{char.core_belief}</p>}
+        {typeof char.voice_style === 'string' && char.voice_style.trim() && <p>口吻：{char.voice_style}</p>}
         {char.goal && <p>目标：{char.goal}</p>}
         {char.physical_state && <small>状态：{char.physical_state}</small>}
         {char.unknown_to_character && char.unknown_to_character.length > 0 && (

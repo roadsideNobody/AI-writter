@@ -382,12 +382,39 @@ describe('conversation workbench', () => {
     expect(composerText()).toMatch(/前 10 章.*感情升温.*糖刀交替.*情绪钩子/)
   })
 
+  it('shows the romance relationship thermometer and character voice in the ledger', async () => {
+    const data = overview()
+    api.overview.mockResolvedValue({ ...data, novel: { ...data.novel, novel_type: 'romance' } })
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.storyLedger.mockResolvedValue({
+      chapter_count: 1, updated_through_chapter: 1, timeline: {}, open_conflicts: [], foreshadowing: [],
+      characters: [{ name: '许峥', voice_style: '紧张时转移话题' }],
+      relationship_state: { stage: '信任破冰', tension_source: '误会尚未解开', last_warm_moment: '留灯等她' },
+    })
+    mount()
+    fireEvent.click(await screen.findByText('故事账本'))
+    expect(await screen.findByText('感情温度计')).toBeInTheDocument()
+    expect(screen.getByText(/信任破冰/)).toBeInTheDocument()
+    expect(screen.getByText(/留灯等她/)).toBeInTheDocument()
+    expect(screen.getByText(/口吻：紧张时转移话题/)).toBeInTheDocument()
+  })
+
+  it('limits paperwork and low dialogue warnings to romance', () => {
+    const text = '协议收据笔录审讯'.repeat(125)
+    for (const phrase of ['事务/调查词汇偏密', '言情章节对话占比偏低']) {
+      expect(analyzeLocalReadability(text, 'romance').warnings.join('')).toContain(phrase)
+      expect(analyzeLocalReadability(text, 'suspense').warnings.join('')).not.toContain(phrase)
+    }
+    const boundary = '协议'.repeat(3) + '风'.repeat(494)
+    expect(analyzeLocalReadability(boundary, 'romance').warnings.join('')).not.toContain('事务/调查')
+  })
+
   it('shows romance beat labels and sends emotional payoff and clear timeline instructions', async () => {
     const data = overview()
     api.overview.mockResolvedValue({ ...data, novel: { ...data.novel, novel_type: 'romance' } })
     api.conversation.mockResolvedValue({ conversation, messages: [] })
     api.planNextChapterBeats.mockResolvedValue({
-      chapter_number: 2, title: '第二把伞', chapter_goal: '试着靠近', due_foreshadowing: [],
+      warnings: ['建议使用生活中常见的职业。'], chapter_number: 2, title: '第二把伞', chapter_goal: '试着靠近', due_foreshadowing: [],
       beats: [{
         location: '车站', characters: '周舟、余安', opponent_move: '把伞偏向她',
         protagonist_action: '悄悄挪近', dialogue_focus: '还顺路吗', outcome: '重新并肩',
@@ -402,6 +429,7 @@ describe('conversation workbench', () => {
     expect(screen.getByLabelText('本章核心想法')).toHaveAttribute('placeholder', expect.stringContaining('情感节点'))
     fireEvent.click(screen.getByRole('button', { name: /生成第 2 章场景节拍卡/ }))
     expect(await screen.findByLabelText('对方举动 / 情感触发')).toHaveValue('把伞偏向她')
+    expect(screen.getByText('建议使用生活中常见的职业。')).toBeInTheDocument()
     expect(screen.getByLabelText('主角反应与心防')).toHaveValue('悄悄挪近')
     expect(screen.getByLabelText('对白与潜台词')).toHaveValue('还顺路吗')
     fireEvent.change(screen.getByLabelText('关系 / 情绪变化'), { target: { value: '她主动牵了他的手' } })
@@ -410,6 +438,7 @@ describe('conversation workbench', () => {
     await waitFor(() => expect(api.createMessage).toHaveBeenCalled())
     const request = api.createMessage.mock.calls[0][2]
     expect(request.intent).toBe('write')
+    expect(request.text).not.toContain('建议使用生活中常见的职业')
     expect(request.text).toContain('她主动牵了他的手')
     expect(request.text).toMatch(/情绪兑现的余韵.*时间线切换.*一两句/)
     expect(request.text).not.toMatch(/切在动态悬崖边|对手主动出招/)

@@ -11,6 +11,8 @@ from application.continuity import build_story_bible, build_budgeted_context, du
 from application.llm_byok import build_byok_adapter
 from application.narrative_guards import (
     character_arc_guidance_block,
+    golden_three_guidance_block,
+    romance_relationship_block,
     recent_tropes_guard_block,
     strand_balance_hint,
     story_phase_guidance_block,
@@ -123,14 +125,17 @@ def _novel_phase_meta(novel) -> tuple[str, int, object]:
     return phase, target, contract
 
 
-def _enrich_characters(characters: list, next_chapter: int) -> list[dict]:
+def _enrich_characters(characters: list, next_chapter: int, novel_type: str) -> list[dict]:
     enriched = []
     for item in characters:
         if not isinstance(item, dict):
             continue
         last_shift = item.get("last_shift_chapter")
         stagnant = next_chapter - last_shift if isinstance(last_shift, int) else 0
-        enriched.append({**item, "stagnant_chapters": max(0, stagnant), "arc_stagnant": stagnant >= 3})
+        character = {**item, "stagnant_chapters": max(0, stagnant), "arc_stagnant": stagnant >= 3}
+        if novel_type != "romance":
+            character.pop("voice_style", None)
+        enriched.append(character)
     return enriched
 
 
@@ -212,7 +217,7 @@ def _build_system_prompt(intent: str, novel_type: str, known_text: str = "", cre
     if intent in ("setting", "outline"):
         system += "\n\n" + render_prompt(
             "chapter/workbench_setting_guard_v1.txt", include_active_rules=False,
-            originality_guard=build_originality_guard(known_text),
+            originality_guard=build_originality_guard(known_text, novel_type),
             genre_guard=render_prompt("chapter/workbench_setting_romance_v1.txt", include_active_rules=False)
             if novel_type == "romance" else "",
         )
@@ -234,10 +239,13 @@ def _combined_sources(original, assets, references, sources, tail_source, target
 
 def _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index, phase_meta=None, novel_type=""):
     chapter_number = chapter_index + 1
-    assembled = assemble_context(settings, sources, explicit) + "\n\n" + editorial_context(build_budgeted_context(memory))
+    context = build_budgeted_context(memory, include_voice=novel_type == "romance")
+    assembled = assemble_context(settings, sources, explicit) + "\n\n" + editorial_context(context)
     phase, total, contract = phase_meta or ("expanding", 0, None)
     blocks = [
         story_phase_guidance_block(phase, chapter_number, total, contract, novel_type=novel_type) if phase != "expanding" else "",
+        golden_three_guidance_block(novel_type, chapter_number),
+        romance_relationship_block(memory, novel_type),
         character_arc_guidance_block(memory, chapter_number),
         recent_tropes_guard_block(memory),
         due_foreshadowing_block(memory, chapter_number),
@@ -515,7 +523,9 @@ class WorkbenchService:
             async with self._track_llm(tenant, novel_id, "adopt", provider, model, source):
                 summary = await _generate_summary(llm, chapter)
                 previous = await self.memory.get_hierarchical_context(tenant, novel_id, index)
-                state = await _generate_story_state(llm, chapter, extract_story_state(previous), index)
+                state = await _generate_story_state(
+                    llm, chapter, extract_story_state(previous), index, getattr(novel, "novel_type", ""),
+                )
             memory_content, metadata = self.memory.build_chapter_memory(chapter)
             return await self.repository.adopt(tenant, novel_id, asset_id, command, {
                 "basis": basis, "summary": summary, "story_state": json.dumps(state, ensure_ascii=False),
@@ -544,6 +554,8 @@ class WorkbenchService:
             hierarchical = await self.memory.get_hierarchical_context(tenant, novel_id, max(chapter_count, 1))
             raw_state = extract_story_state(hierarchical)
         parsed = _parse_story_state_json(raw_state)
+        novel_type = getattr(novel, "novel_type", "")
+        relationship = parsed.get("relationship_state") if novel_type == "romance" else None
         next_chapter = chapter_count + 1
         phase, target_chapters, _ = _novel_phase_meta(novel)
         near_ending = bool(target_chapters > 0 and phase == "expanding" and chapter_count >= int(target_chapters * 0.8))
@@ -552,12 +564,13 @@ class WorkbenchService:
             "target_chapters": target_chapters,
             "story_phase": phase,
             "near_ending": near_ending,
-            "strand_hint": strand_balance_hint(parsed, getattr(novel, "novel_type", "")),
+            "strand_hint": strand_balance_hint(parsed, novel_type),
             "updated_through_chapter": parsed.get("updated_through_chapter", 0),
             "timeline": parsed.get("timeline") or {},
             "last_transition": parsed.get("last_transition") or {},
             "locations": parsed.get("locations") or [],
-            "characters": _enrich_characters(parsed.get("characters") or [], next_chapter),
+            "relationship_state": relationship if isinstance(relationship, dict) else {},
+            "characters": _enrich_characters(parsed.get("characters") or [], next_chapter, novel_type),
             "open_conflicts": parsed.get("open_conflicts") or [],
             "foreshadowing": _enrich_foreshadowing(parsed.get("foreshadowing") or [], next_chapter),
             "recent_narrative_patterns": (parsed.get("recent_narrative_patterns") or [])[-6:],
@@ -630,12 +643,12 @@ class WorkbenchService:
         llm, provider, model, source = await self._resolve_llm(tenant, writer=True)
         async with self._track_llm(tenant, novel_id, "patch_span", provider, model, source):
             if command.start == 0 and command.end == len(content) and command.mode == "de_ai" and not command.instruction.strip():
-                before = analyze_prose_readability(content)
+                before = analyze_prose_readability(content, novel_type)
                 replacement = await polish_chapter_prose(llm, content, novel_type)
                 return {
                     "asset_id": asset_id, "asset_version": asset["version"], "start": 0, "end": len(content),
                     "original_span": content, "replacement_span": replacement,
-                    "readability_before": before, "readability_after": analyze_prose_readability(replacement),
+                    "readability_before": before, "readability_after": analyze_prose_readability(replacement, novel_type),
                 }
             result = await patch_prose_span(llm, content, command.start, command.end, novel_type, command.mode, command.instruction)
             return {"asset_id": asset_id, "asset_version": asset["version"], **result}

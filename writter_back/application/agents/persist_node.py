@@ -232,7 +232,7 @@ def _recent_patterns(
 
 
 async def _generate_story_state(
-    llm: Any, chapter: dict[str, Any], previous: str, index: int,
+    llm: Any, chapter: dict[str, Any], previous: str, index: int, novel_type: str = "",
 ) -> dict[str, Any]:
     emit_workflow_event(
         "status",
@@ -243,7 +243,7 @@ async def _generate_story_state(
 
     prompt = build_story_state_prompt(
         index, chapter["title"], chapter["content"], previous_state=previous,
-        chapter_outline=chapter["outline"],
+        chapter_outline=chapter["outline"], novel_type=novel_type,
     )
     for _attempt in range(2):
         generated = await llm.structured_generate(
@@ -277,7 +277,7 @@ async def _persist_chapter(
     memory_content, memory_metadata = memory_service.build_chapter_memory(chapter)
     summary = await _generate_summary(llm, chapter)
     previous = extract_story_state(state.get("memory_context", ""))
-    story_state = await _generate_story_state(llm, chapter, previous, chapter["chapter_index"])
+    story_state = await _generate_story_state(llm, chapter, previous, chapter["chapter_index"], state.get("novel_type", ""))
     rolling_plan = chapter["outline"].get("rolling_plan", [])
     progress = await _chapter_progress(
         repository, tenant_id, novel_id, state, chapter,

@@ -1114,6 +1114,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
 
           {canvasAsset ? (
             <DraftCanvasPanel
+              novelType={overview.novel.novel_type}
               novelId={novelId}
               asset={canvasAsset}
               onClose={() => setCanvasAssetId(undefined)}
@@ -1121,6 +1122,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
             />
           ) : activeChapter ? (
             <ChapterReaderPanel
+              novelType={overview.novel.novel_type}
               key={`${activeChapter.id}:${activeChapter.version}`}
               novelId={novelId}
               chapterSummary={activeChapter}
@@ -1136,6 +1138,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
         {showRight && (
           <div className={mobilePane === 'assets' ? 'mobile-active' : ''}>
             <AssetWorkspace
+              novelType={overview.novel.novel_type}
               novelId={novelId}
               assets={overview.assets}
               legacySources={overview.legacy_sources || []}

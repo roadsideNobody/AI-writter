@@ -16,6 +16,7 @@ import { analyzeLocalReadability } from './readability'
 
 export function ChapterReaderPanel({
   novelId,
+  novelType,
   chapterSummary,
   onClose,
   onSaved,
@@ -24,6 +25,7 @@ export function ChapterReaderPanel({
   onReviewChapter,
 }: {
   novelId: string
+  novelType?: string
   chapterSummary: ChapterSummary
   onClose: () => void
   onSaved: () => void
@@ -59,7 +61,7 @@ export function ChapterReaderPanel({
     queueMicrotask(() => void loadChapter())
   }, [loadChapter])
 
-  const metrics = useMemo(() => analyzeLocalReadability(content), [content])
+  const metrics = useMemo(() => analyzeLocalReadability(content, novelType), [content, novelType])
   const dirty = Boolean(detail && (title !== detail.title || content !== (detail.content || '')))
 
   const save = useCallback(async () => {

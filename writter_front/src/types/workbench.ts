@@ -187,6 +187,12 @@ export interface StyleProfile {
 }
 
 export interface StoryLedgerResponse {
+  relationship_state?: {
+    stage?: string
+    tension_source?: string
+    last_warm_moment?: string
+    unspoken_feelings?: string
+  }
   strand_hint?: string
   chapter_count: number
   target_chapters?: number
@@ -200,6 +206,7 @@ export interface StoryLedgerResponse {
     physical_state?: string
     emotional_state?: string
     goal?: string
+    voice_style?: string
     arc_stage?: string
     core_belief?: string
     last_shift_chapter?: number
@@ -255,6 +262,7 @@ export interface NextChapterBeatsRequest extends Partial<PacingTuning> {
 }
 
 export interface NextChapterBeatsResponse extends Partial<PacingTuning> {
+  warnings?: string[]
   chapter_number: number
   story_phase?: StoryPhase
   title: string

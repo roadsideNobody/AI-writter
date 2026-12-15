@@ -26,8 +26,9 @@ interface CachedCanvasState {
 
 const canvasCache = new Map<string, CachedCanvasState>()
 
-function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }: {
+function DraftCanvasBody({ novelId, novelType, asset, embedded = false, onClose, onSaved }: {
   novelId: string
+  novelType?: string
   asset: WorkbenchAsset
   embedded?: boolean
   onClose: () => void
@@ -48,7 +49,7 @@ function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }:
     canvasCache.set(cacheKey, { content, patchResult, patching })
   }, [cacheKey, content, patchResult, patching])
 
-  const metrics = useMemo(() => analyzeLocalReadability(content), [content])
+  const metrics = useMemo(() => analyzeLocalReadability(content, novelType), [content, novelType])
   const hasSelection = selection.end > selection.start
   const dirty = content !== asset.content
 
@@ -252,8 +253,9 @@ function DraftCanvasBody({ novelId, asset, embedded = false, onClose, onSaved }:
   </div>
 }
 
-export function DraftCanvasPanel({ novelId, asset, onClose, onSaved }: {
+export function DraftCanvasPanel({ novelId, novelType, asset, onClose, onSaved }: {
   novelId: string
+  novelType?: string
   asset: WorkbenchAsset
   onClose: () => void
   onSaved: (updated?: WorkbenchAsset) => void
@@ -263,6 +265,7 @@ export function DraftCanvasPanel({ novelId, asset, onClose, onSaved }: {
       <DraftCanvasBody
         key={`${asset.id}:${asset.version}`}
         novelId={novelId}
+        novelType={novelType}
         asset={asset}
         embedded
         onClose={onClose}
@@ -272,8 +275,9 @@ export function DraftCanvasPanel({ novelId, asset, onClose, onSaved }: {
   )
 }
 
-export function DraftCanvasDrawer({ novelId, asset, onClose, onSaved }: {
+export function DraftCanvasDrawer({ novelId, novelType, asset, onClose, onSaved }: {
   novelId: string
+  novelType?: string
   asset?: WorkbenchAsset
   onClose: () => void
   onSaved: () => void
@@ -284,6 +288,6 @@ export function DraftCanvasDrawer({ novelId, asset, onClose, onSaved }: {
     onClose={onClose}
     size="large"
   >
-    {asset && <DraftCanvasBody key={`${asset.id}:${asset.version}`} novelId={novelId} asset={asset} onClose={onClose} onSaved={onSaved} />}
+    {asset && <DraftCanvasBody key={`${asset.id}:${asset.version}`} novelId={novelId} novelType={novelType} asset={asset} onClose={onClose} onSaved={onSaved} />}
   </Drawer>
 }

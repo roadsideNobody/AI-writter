@@ -828,3 +828,140 @@ def test_workbench_editorial_context_and_strand_retention():
     record_chapter_strand(json.dumps(previous), current, 11)
     assert current["strand_history"] == previous["strand_history"][1:] + [{"chapter": 11, "strand": "fire"}]
     assert not strand_balance_hint({**previous, "updated_through_chapter": 11}, "urban")
+
+
+def test_originality_characters_and_grounded_jobs():
+    from application.workbench.beats import build_originality_guard
+    from application.workbench.quality_guards import inspect_grounded_setting
+
+    guard = build_originality_guard("周砚舟", "romance")
+    assert "砚" not in guard and "澜、沉、深、墨、渊、辞" in guard
+    assert "真实存在" in guard and "真实存在" not in build_originality_guard("", "fantasy")
+    assert "真实存在" in build_originality_guard("", "suspense")
+    text = "实时复核裁判员周砚舟见到孟听澜，周砚舟停了下来。"
+    issues = inspect_grounded_setting(text, "romance")
+    assert len(issues) == 2 and "实时复核裁判员" in issues[0] and "姓名" in issues[1]
+    assert not inspect_grounded_setting(text, "romance", "实时复核裁判员周砚舟")
+    assert not inspect_grounded_setting("剧场舞台监督林小满和现场音响师许峥", "romance")
+    assert not inspect_grounded_setting("记忆核验员", "fantasy")
+    assert not inspect_grounded_setting("周砚舟和孟听澜", "urban")
+
+
+def test_romance_memory_and_golden_three_are_isolated():
+    import json
+    from application.continuity import project_story_state
+    from application.narrative_guards import golden_three_guidance_block, romance_relationship_block
+    from application.prompts.memory_prompts import build_story_state_prompt
+    from application.workbench.service import _assemble_snapshot_context
+
+    raw = json.dumps({"characters": [{"name": "许峥", "voice_style": "短句反问"}],
+                      "relationship_state": {"stage": "试探", "last_warm_moment": "帮她留灯"}})
+    memory = f"<S层故事状态>\n{raw}"
+    assert "口吻=短句反问" in project_story_state(raw, 1500)
+    assert "帮她留灯" in romance_relationship_block(raw, "romance")
+    assert "试探" in romance_relationship_block(memory, "romance")
+    assert not romance_relationship_block(raw, "suspense")
+    assert not romance_relationship_block('{}', "romance")
+    for genre in ("romance", "suspense"):
+        prompt = build_story_state_prompt(0, "留灯", "正文", novel_type=genre)
+        assert ("voice_style" in prompt) == ("relationship_state" in prompt) == (genre == "romance")
+    for number, anchor in enumerate(("500", "嘴硬心软", "小高潮"), 1):
+        assert anchor in golden_three_guidance_block("romance", number)
+        assert not golden_three_guidance_block("suspense", number)
+    assert not golden_three_guidance_block("romance", 4)
+    context = _assemble_snapshot_context([], [], [], memory, 0, novel_type="romance")
+    assert "帮她留灯" in context and "500" in context
+
+
+@pytest.mark.asyncio
+async def test_romance_beats_include_guidance_and_warn_without_retry():
+    from application.workbench.beats import generate_next_chapter_beats
+
+    llm = AsyncMock()
+    llm.structured_generate.return_value = {"beats": [{"characters": "记忆核验员与实时复核裁判员"}]}
+    result = await generate_next_chapter_beats(
+        llm, novel_type="romance", title="留灯", chapter_number=2, guidance="",
+        settings_text="记忆核验员", story_ledger={"relationship_state": {"stage": "信任破冰"}},
+        memory_context="", previous_tail="",
+    )
+    llm.structured_generate.assert_awaited_once()
+    prompt = llm.structured_generate.call_args.kwargs["prompt"]
+    assert "嘴硬心软" in prompt and "【当前感情温度与关系进度】" in prompt and "信任破冰" in prompt
+    assert "实时复核裁判员" in result["warnings"][0] and "记忆核验员" not in result["warnings"][0]
+
+
+def test_romance_tone_and_dialogue_thresholds():
+    from application.prose_polish import analyze_prose_readability
+
+    def warnings(text, genre="romance"):
+        return "".join(analyze_prose_readability(text, novel_type=genre)["warnings"])
+
+    text = "协议收据笔录审讯" * 125
+    for phrase in ("事务/调查词汇偏密", "言情章节对话占比偏低"):
+        assert phrase in warnings(text) and phrase not in warnings(text, "suspense")
+    assert "事务/调查" not in warnings("协议" * 3 + "风" * 494)
+    assert "事务/调查" in warnings("协议" * 4 + "风" * 492)
+    assert "言情章节" not in warnings("“" + "好" * 198 + "”" + "风" * 800)
+
+
+def test_romance_quality_benchmark_checks_six_dimensions(tmp_path):
+    from scripts.romance_quality_benchmark import evaluate_chapters, read_chapters
+
+    bad = "实时复核裁判员" + "协议收据" * 300
+    result = evaluate_chapters([{"title": f"第{i}章 相遇", "content": bad} for i in (1, 2)])
+    assert not result["passed"] and len(result["dimensions"]) == 6
+    assert not result["dimensions"]["romance_tone_balance"]["passed"]
+    assert not result["dimensions"]["grounded_setting"]["passed"]
+    assert any("重复" in issue for issue in result["improvements"])
+    body = "林小满把伞往他那边挪了挪。“你怎么知道我今天要加班？”许峥笑了笑，把手里的纸袋递给她。“猜的，趁热吃。”\n" * 50
+    export = tmp_path / "小说.txt"
+    export.write_text(f"书名\n第一章 雨夜\n{body}第2章 留灯\n{body}", encoding="utf-8")
+    chapters = read_chapters(export)
+    assert len(chapters) == 2 and evaluate_chapters(chapters)["passed"]
+    assert not evaluate_chapters([])["passed"]
+    folder = tmp_path / "chapters"
+    folder.mkdir()
+    for i in (10, 2):
+        (folder / f"{i}.md").write_text(f"# 第{i}章 夜班{i}\n{body}", encoding="utf-8")
+    assert read_chapters(folder)[0]["title"].endswith("夜班2")
+
+
+@pytest.mark.asyncio
+async def test_genre_relationship_only_ledger_does_not_leak_into_other_genres():
+    from application.workbench.beats import generate_next_chapter_beats
+    from service.value_objects.novel_type import NovelType
+
+    llm = AsyncMock()
+    llm.structured_generate.return_value = {"beats": [{"location": "车站"}]}
+    for genre in NovelType:
+        if genre.value == "romance":
+            continue
+        await generate_next_chapter_beats(
+            llm, novel_type=genre.value, title="到站", chapter_number=1, guidance="", settings_text="",
+            story_ledger={"relationship_state": {"stage": "试探期留灯"}}, memory_context="", previous_tail="",
+        )
+        prompt = llm.structured_generate.await_args.kwargs["prompt"]
+        assert "试探期留灯" not in prompt and "【黄金三章·" not in prompt
+        assert "【当前感情温度与关系进度】" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_workbench_romance_ledger_returns_voice_and_relationship_after_chapter_three():
+    import json
+    from types import SimpleNamespace
+    from application.workbench.service import WorkbenchService, _assemble_snapshot_context
+
+    novels, memory = AsyncMock(), AsyncMock()
+    novels.find_by_id_with_chapters.return_value = SimpleNamespace(novel_type="romance", chapters=[1, 2, 3])
+    state = {"characters": [{"name": "许峥", "voice_style": "嘴硬心软"}],
+             "relationship_state": {"stage": "信任破冰", "unspoken_feelings": "想再陪她走一站"}}
+    raw = "<S层故事状态>\n" + json.dumps(state, ensure_ascii=False)
+    memory.get_hierarchical_context.return_value = raw
+    service = WorkbenchService(None, novels, None, None, memory)
+    ledger = await service.story_ledger(SimpleNamespace(tenant_id="test"), "novel")
+    assert ledger["relationship_state"] == state["relationship_state"]
+    assert ledger["characters"][0]["voice_style"] == "嘴硬心软"
+    context = _assemble_snapshot_context([], [], [], raw, 3, novel_type="romance")
+    assert "想再陪她走一站" in context and "口吻=嘴硬心软" in context and "【黄金三章·" not in context
+    other = _assemble_snapshot_context([], [], [], raw, 1, novel_type="suspense")
+    assert "想再陪她走一站" not in other and "口吻=嘴硬心软" not in other

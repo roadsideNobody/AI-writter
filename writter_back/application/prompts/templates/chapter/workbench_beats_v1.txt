@@ -3,6 +3,7 @@
 
 【创作阶段与收官指令】
 $phase_guidance
+$golden_three
 
 【作者本章补充想法】
 $guidance
@@ -17,6 +18,7 @@ $settings_excerpt
 【当前状态与角色动态弧光】
 $story_ledger
 $character_arc_guidance
+$relationship
 
 【待推进/回收伏笔】
 $due_foreshadowing

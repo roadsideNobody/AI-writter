@@ -332,6 +332,7 @@ function ReviewDrawer({ asset, onClose, onRepairIssue }: {
 
 export function AssetWorkspace({
   novelId,
+  novelType,
   assets,
   legacySources,
   chapters,
@@ -347,6 +348,7 @@ export function AssetWorkspace({
   onActivityChange,
 }: {
   novelId: string
+  novelType?: string
   assets: WorkbenchAsset[]
   legacySources: WorkbenchSource[]
   chapters: ChapterSummary[]
@@ -558,7 +560,7 @@ export function AssetWorkspace({
     </Modal>
     <AdoptionDialog novelId={novelId} asset={adopting} chapters={chapters} onClose={() => setAdopting(undefined)} onAdopted={onChanged} onActivityChange={onActivityChange} />
     <ReviewDrawer asset={reviewDetails} onClose={() => setReviewDetails(undefined)} onRepairIssue={onRepairIssue} />
-    <DraftCanvasDrawer novelId={novelId} asset={polishing} onClose={() => setPolishing(undefined)} onSaved={() => onChanged()} />
+    <DraftCanvasDrawer novelType={novelType} novelId={novelId} asset={polishing} onClose={() => setPolishing(undefined)} onSaved={() => onChanged()} />
     <SourceDrawer sources={sources} available={searchAvailable} open={sourceOpen} onClose={() => setSourceOpen(false)} />
   </>
 }

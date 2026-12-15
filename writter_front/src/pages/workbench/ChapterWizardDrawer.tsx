@@ -293,6 +293,9 @@ export function ChapterWizardDrawer({
     </section>
 
     {plan && <section aria-label="场景节拍卡编辑区">
+      {plan.warnings?.length ? <Alert
+        type="warning" showIcon style={{ marginBottom: 10 }} title={plan.warnings.join(' ')}
+      /> : null}
       {plan.due_foreshadowing.length > 0 && <Alert
         type="info"
         showIcon

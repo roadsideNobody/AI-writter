@@ -21,6 +21,33 @@ def _parse_state(raw_or_memory: str) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+_GOLDEN_THREE = {"romance": "chapter/golden_three_romance_ch{number}_v1.txt"}
+
+
+def golden_three_guidance_block(novel_type: str, chapter_number: int) -> str:
+    template = _GOLDEN_THREE.get(novel_type)
+    if not template or chapter_number not in (1, 2, 3):
+        return ""
+    return render_prompt(template.format(number=chapter_number), include_active_rules=False).strip()
+
+
+def romance_relationship_block(raw_or_memory: str, novel_type: str) -> str:
+    if novel_type != "romance":
+        return ""
+    state = _parse_state(raw_or_memory).get("relationship_state")
+    if not isinstance(state, dict):
+        return ""
+    fields = {"stage": "关系阶段", "tension_source": "拉扯", "last_warm_moment": "上次心动", "unspoken_feelings": "未说出口"}
+    parts = []
+    for key, label in fields.items():
+        value = state.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(f"{label}={value.strip()[:80]}")
+    if not parts:
+        return ""
+    return "【当前感情温度与关系进度】\n" + "｜".join(parts) + "\n顺着当前关系阶段推进，严禁失忆退回冷漠初见，避免复读上次心动的同款发糖套路。"
+
+
 STRANDS = ("quest", "fire", "constellation")
 
 

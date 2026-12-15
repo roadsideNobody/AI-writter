@@ -71,7 +71,9 @@ function rhythmWarnings(content: string, words: number, dialogues: RegExpExecArr
   return warnings
 }
 
-export function analyzeLocalReadability(content: string): ReadabilityMetrics {
+const COLD_TERMS = /协议|复印件|收据|笔录|审讯|核验|证据|条款|过户|监控|防盗链|司法|起诉/g
+
+export function analyzeLocalReadability(content: string, novelType = ''): ReadabilityMetrics {
   const wordCount = Array.from(content.replace(/\s+/g, '')).length
   const matches = Array.from(content.matchAll(DIALOGUE_REGEX))
   let dialogueChars = 0
@@ -115,6 +117,15 @@ export function analyzeLocalReadability(content: string): ReadabilityMetrics {
   if (clicheHits.length > 0) {
     const top = clicheHits.slice(0, 4).map((item) => `${item.phrase}(${item.count}次)`).join('、')
     warnings.push(`命中高频 AI 套话：${top}。`)
+  }
+
+  if (novelType === 'romance') {
+    if (wordCount >= 500 && (content.match(COLD_TERMS)?.length ?? 0) * 1000 > 6 * wordCount) {
+      warnings.push('事务/调查词汇偏密，建议把篇幅重心收回到人物情绪与关系互动上。')
+    }
+    if (wordCount >= 1000 && dialogueRatio < 20) {
+      warnings.push('言情章节对话占比偏低，建议增加直接对手戏与潜台词拉扯。')
+    }
   }
 
   return {

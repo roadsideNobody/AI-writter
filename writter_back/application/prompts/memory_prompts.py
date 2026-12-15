@@ -24,11 +24,16 @@ def build_story_state_prompt(
     chapter_content: str,
     previous_state: str = "",
     chapter_outline: dict | None = None,
+    novel_type: str = "",
 ) -> str:
     """Merge the previous S-layer state with facts established by this chapter."""
     chapter_number = chapter_index + 1
+    romance = novel_type == "romance"
     return render_prompt(
         "memory/story_state.txt",
+        voice_field=' "voice_style": "说话口吻与习惯（如短句反问/嘴硬心软/紧张时转移话题）",' if romance else "",
+        relationship_field=render_prompt("memory/romance_relationship_v1.txt", include_active_rules=False) if romance else "",
+        romance_rule="voice_style 据实选填；relationship_state 仅涉及核心感情线时填写，否则留空对象 {}。\n" if romance else "",
         previous_state=compact_text(previous_state, 4500, tail_ratio=0.35) if previous_state else "{}",
         chapter_outline=json.dumps(chapter_outline or {}, ensure_ascii=False),
         chapter_number=chapter_number,

@@ -11,16 +11,16 @@ $chapter_outline
 【第$chapter_number章：$chapter_title】
 $chapter_content
 
-【输出 JSON】
+$romance_rule【输出 JSON】
 {
   "timeline": {"current_time": "", "elapsed": "", "sequence_notes": []},
   "locations": [{"character": "", "location": "", "since_chapter": $chapter_number}],
   "characters": [{
-    "name": "", "physical_state": "", "emotional_state": "", "goal": "",
+    "name": "", "physical_state": "", "emotional_state": "", "goal": "",$voice_field
     "arc_stage": "", "core_belief": "", "last_shift_chapter": $chapter_number,
     "knowledge": [], "unknown_to_character": [], "inventory": [], "relationships": []
   }],
-  "open_conflicts": [{"id": "", "description": "", "introduced_chapter": 1, "status": "open"}],
+$relationship_field  "open_conflicts": [{"id": "", "description": "", "introduced_chapter": 1, "status": "open"}],
   "foreshadowing": [{
     "id": "", "description": "", "introduced_chapter": 1,
     "target_chapter": null, "priority": "major|minor", "status": "open|resolved|ignored"

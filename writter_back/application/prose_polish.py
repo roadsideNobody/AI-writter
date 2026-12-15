@@ -5,12 +5,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from application.prompts.chapter_writer_prompts import (
-    build_chapter_system_prompt,
-    writer_temperature,
-)
-from application.prompts.template_loader import render_prompt
-
 AI_CLICHES: tuple[str, ...] = (
     "眼中闪过一丝",
     "嘴角勾起一抹弧度",
@@ -95,12 +89,10 @@ def _tagged_dialogues(text: str) -> int:
                or _AFTER.search(text[m.end():m.end() + 14]))
 
 
-def _rhythm_warnings(content: str, words: int, dialogues: int) -> list[str]:
+def _rhythm_warnings(content: str, words: int) -> list[str]:
     warnings = []
     if words >= 500 and len(_ADVERBS.findall(content)) * 1000 > 5 * words:
         warnings.append("万能副词过密，删去多余修饰，用具体动作表现轻重快慢。")
-    if dialogues >= 6 and _tagged_dialogues(content) * 100 > 45 * dialogues:
-        warnings.append("对话标签过密，建议用前置动作引出对白。")
     streak = longest = largest = 0
     for line in content.splitlines():
         paragraph = re.sub(r"\s+", "", line)
@@ -137,7 +129,10 @@ def _build_warnings(
     return warnings
 
 
-def analyze_prose_readability(content: str) -> dict[str, Any]:
+_COLD_TERMS = re.compile(r"协议|复印件|收据|笔录|审讯|核验|证据|条款|过户|监控|防盗链|司法|起诉")
+
+
+def analyze_prose_readability(content: str, novel_type: str = "") -> dict[str, Any]:
     """Compute zero-cost deterministic web-fiction readability signals."""
     word_count = len(re.sub(r"\s+", "", content))
     dialogue_count, dialogue_ratio, first_dialogue, longest_gap = _dialogue_stats(content)
@@ -148,9 +143,25 @@ def analyze_prose_readability(content: str) -> dict[str, Any]:
     warnings = _build_warnings(
         word_count, dialogue_count, first_dialogue, longest_gap, cliches
     )
-    warnings.extend(_rhythm_warnings(content, word_count, dialogue_count))
+    tagged = _tagged_dialogues(content) if dialogue_count else 0
+    tags_dense = dialogue_count >= 6 and tagged * 100 > 45 * dialogue_count
+    rhythm = _rhythm_warnings(content, word_count)
+    warnings.extend(rhythm)
+    if tags_dense:
+        warnings.append("对话标签过密，建议用前置动作引出对白。")
+    cold_hits = len(_COLD_TERMS.findall(content)) if novel_type == "romance" else 0
+    cold_dense = word_count >= 500 and cold_hits * 1000 > 6 * word_count
+    if cold_dense:
+        warnings.append("事务/调查词汇偏密，建议把篇幅重心收回到人物情绪与关系互动上。")
+    if novel_type == "romance" and word_count >= 1000 and dialogue_ratio < 20:
+        warnings.append("言情章节对话占比偏低，建议增加直接对手戏与潜台词拉扯。")
     return {
         "word_count": word_count,
+        "tagged_dialogues": tagged,
+        "tags_dense": tags_dense,
+        "rhythm_warnings": rhythm,
+        "cold_hits": cold_hits,
+        "cold_dense": cold_dense,
         "dialogue_count": dialogue_count,
         "dialogue_ratio": dialogue_ratio,
         "first_dialogue_offset": first_dialogue,
@@ -166,22 +177,27 @@ def _signals_text(metrics: dict[str, Any]) -> str:
     return "\n".join(f"- {item}" for item in warnings) if warnings else "- 保持紧凑节奏与自然口语，继续压缩冗余表达。"
 
 
+async def _generate_edit(llm: Any, template: str, novel_type: str, **values: str) -> str:
+    from application.prompts.chapter_writer_prompts import build_chapter_system_prompt, writer_temperature
+    from application.prompts.template_loader import render_prompt
+
+    prompt = render_prompt(template, include_active_rules=False, novel_type=novel_type, **values)
+    return await llm.generate(
+        prompt,
+        system_prompt=build_chapter_system_prompt(novel_type),
+        temperature=writer_temperature(),
+    )
+
+
 async def polish_chapter_prose(llm: Any, content: str, novel_type: str) -> str:
     """Run one guarded De-AI & pacing polish pass without breaking hard facts."""
     if not content.strip():
         return content
-    metrics = analyze_prose_readability(content)
-    prompt = render_prompt(
-        "chapter/de_ai_polish_v1.txt",
-        include_active_rules=False,
-        novel_type=novel_type,
+    metrics = analyze_prose_readability(content, novel_type)
+    polished = await _generate_edit(
+        llm, "chapter/de_ai_polish_v1.txt", novel_type,
         detected_signals=_signals_text(metrics),
         content=content,
-    )
-    polished = await llm.generate(
-        prompt,
-        system_prompt=build_chapter_system_prompt(novel_type),
-        temperature=writer_temperature(),
     )
     cleaned = str(polished or "").strip()
     if len(cleaned) < max(80, int(len(content) * 0.45)):
@@ -204,24 +220,17 @@ async def patch_prose_span(
     selected = content[start:end]
     prefix = content[max(0, start - 500) : start]
     suffix = content[end : min(len(content), end + 500)]
-    before_metrics = analyze_prose_readability(content)
-    span_metrics = analyze_prose_readability(selected)
+    before_metrics = analyze_prose_readability(content, novel_type)
+    span_metrics = analyze_prose_readability(selected, novel_type)
     guidance = SPAN_MODE_GUIDANCE.get(mode, SPAN_MODE_GUIDANCE["custom"])
-    prompt = render_prompt(
-        "chapter/span_patch_v1.txt",
-        include_active_rules=False,
-        novel_type=novel_type,
+    raw = await _generate_edit(
+        llm, "chapter/span_patch_v1.txt", novel_type,
         mode_guidance=guidance,
         instruction=instruction.strip() or "按改写目标自然精修该段。",
         detected_signals=_signals_text(span_metrics),
         prefix=prefix or "（片段位于章首）",
         selected=selected,
         suffix=suffix or "（片段位于章尾）",
-    )
-    raw = await llm.generate(
-        prompt,
-        system_prompt=build_chapter_system_prompt(novel_type),
-        temperature=writer_temperature(),
     )
     replacement = str(raw or "").strip()
     if not replacement:
@@ -233,5 +242,5 @@ async def patch_prose_span(
         "original_span": selected,
         "replacement_span": replacement,
         "readability_before": before_metrics,
-        "readability_after": analyze_prose_readability(merged),
+        "readability_after": analyze_prose_readability(merged, novel_type),
     }

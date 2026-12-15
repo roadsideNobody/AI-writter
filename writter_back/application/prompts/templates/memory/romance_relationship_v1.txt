@@ -1,0 +1,6 @@
+  "relationship_state": {
+    "stage": "当前关系阶段（如初遇试探/暧昧拉扯/信任破冰/危机考验/双向奔赴）",
+    "tension_source": "当前核心情感拉扯或未解误会",
+    "last_warm_moment": "最近一次让人心动或偏爱的具体细节",
+    "unspoken_feelings": "双方藏着未说出口的真心"
+  },
