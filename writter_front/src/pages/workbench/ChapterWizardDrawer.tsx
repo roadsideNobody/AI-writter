@@ -51,15 +51,16 @@ function PacingOptions({ value, change, finale, disabled }: {
 }
 
 function writingRequirements(phase: StoryPhase, romance: boolean, hook: PacingTuning['hook_preference']): string {
+  const repair = '若节拍细节存在常识瑕疵或物件、主语不通顺，优先按现实逻辑和前后连贯自动修正。'
   if (romance) {
     const ending = phase === 'finale'
       ? '兑现两人的感情承诺，写清最终选择，留下生活余韵。'
       : hook !== 'auto' ? `用${hookLabels[hook]}收尾，落在两人的关系变化上。` : '结尾落在让人心动、揪心或期待下一章情绪兑现的余韵处。'
-    return `写作要求：直接输出完整正文，不要复述节拍提纲。自然展开情绪拉扯、生活化细节与关系推进，${ending}新出现的背景、手续或时间线切换用一两句自然带明，不要写得云里雾里。`
+    return `写作要求：直接输出完整正文，不要复述节拍提纲。充分展开环境细节、多轮自然对白与情绪拉扯，${ending}新出现的背景、手续或时间线切换用一两句自然带明，不要写得云里雾里。${repair}`
   }
   return phase === 'finale'
-    ? '写作要求：直接输出完整大结局正文，不要复述节拍提纲；完成核心主线兑现与人物弧光落地，自然收官并留有余韵，禁止强行抛出新反派或新悬崖。'
-    : `写作要求：直接输出小说正文，不要复述节拍提纲；突出人际对白交锋、情绪张力与局面推进，${hook === 'auto' ? '结尾切在动态悬崖边' : `以${hookLabels[hook]}收尾`}。`
+    ? `写作要求：直接输出完整大结局正文，不要复述节拍提纲；完成核心主线兑现与人物弧光落地，自然收官并留有余韵，禁止强行抛出新反派或新悬崖。${repair}`
+    : `写作要求：直接输出小说正文，不要复述节拍提纲；充分展开场景动作、人际对白交锋与局面推进，${hook === 'auto' ? '结尾切在动态悬崖边' : `以${hookLabels[hook]}收尾`}。${repair}`
 }
 
 function compileBeatsPrompt(plan: NextChapterBeatsResponse, phase: StoryPhase, novelType?: string): string {
@@ -77,13 +78,16 @@ function compileBeatsPrompt(plan: NextChapterBeatsResponse, phase: StoryPhase, n
     `- ${labels.outcome}：${beat.outcome}`,
   ].join('\n'))
   const hook = plan.hook_preference ?? 'auto'
+  const budget = plan.word_budget ?? 'crisp'
+  const perBeat = Math.round((budget === 'rich' ? 4400 : 2850) / Math.max(1, plan.beats.length))
+  const minWords = budget === 'rich' ? 3600 : 2500
   const endingLabel = phase === 'finale' ? '大结局终局落点与余韵' : hook === 'auto' ? labels.exit_hook : hookLabels[hook]
   return [
-    `请严格按以下已确认的第 ${plan.chapter_number} 章场景节拍直接撰写完整正文（章节名：《${plan.title}》）：`,
+    `请以下列第 ${plan.chapter_number} 章场景节拍为剧情骨架，自然展开为完整、连贯、有呼吸感的小说正文（章节名：《${plan.title}》）：`,
     `【本章核心目标】${plan.chapter_goal}`,
     ...beatLines,
     `【${endingLabel}】${plan.exit_hook}`,
-    `篇幅建议：${budgetLabels[plan.word_budget ?? 'crisp']}，不为凑字重复铺陈。本章重心：${focusLabels[plan.chapter_focus ?? 'auto']}。`,
+    `篇幅硬目标：${budgetLabels[budget]}（不少于 ${minWords} 字，每场戏充分展开约 ${perBeat} 字的画面、多轮对白与情绪过渡，严禁写成提纲拼贴）。本章重心：${focusLabels[plan.chapter_focus ?? 'auto']}。`,
     writingRequirements(phase, romance, hook),
   ].join('\n\n')
 }

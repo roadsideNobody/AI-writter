@@ -98,8 +98,8 @@ def _pacing_tuning(focus: str, hook: str, budget: str, phase: str) -> str:
     priorities = {"quest": "推进主线目标", "fire": "感情与人物羁绊", "transition": "过渡休整与余波"}
     endings = {"emotion": "情绪余韵", "desire": "未竟心愿", "choice": "关键抉择", "crisis": "危机迫近"}
     ending = "兑现承诺，自然收官" if phase == "finale" else endings.get(hook, "自动，顺应题材与阶段")
-    length = "4000–5000 字，充分展开" if budget == "rich" else "2500–3200 字，轻快紧凑"
-    return f"本章侧重：{priorities.get(focus, '自然承接前文')}；章尾：{ending}。\n按正文 {length} 安排场次，避免注水。"
+    length = "4000–5000 字（3个饱满场次）" if budget == "rich" else "2500–3200 字（2–3个饱满场次，每场留足展开空间）"
+    return f"本章侧重：{priorities.get(focus, '自然承接前文')}；章尾：{ending}。\n按正文 {length} 安排剧情骨架，每格限 1–2 句要点、不写死逐句台词。"
 
 
 def _beat_state(story_ledger: dict, memory_context: str) -> tuple[str, str]:

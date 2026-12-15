@@ -25,7 +25,7 @@ _LABELS = {
 _NUMBER = r"第[ \t]*[\d零〇一二两三四五六七八九十百千万]+[ \t]*章"
 _HEADING = re.compile(rf"^[ \t]*(?:#{{1,6}}[ \t]*)?({_NUMBER}[^\n]{{0,80}})$", re.M)
 _INTERACTION = re.compile(r'“[^”\n]+”|「[^」\n]+」|"[^"\n]+"|对视|相视|碰面|迎面撞|拉住[他她]|递给[他她]|叫住[他她]|握住对方')
-_MIN_WORDS, _MAX_WORDS = 1500, 7000
+_MIN_WORDS, _MAX_WORDS = 2200, 7000
 
 
 def _read_file(path: Path) -> list[dict]:
