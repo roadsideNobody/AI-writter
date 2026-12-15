@@ -711,13 +711,14 @@
 .source-hit p { white-space: pre-wrap; line-height: 1.75; margin: 6px 0 0; }
 .source-hit small { color: #777; }
 
-.asset-review-result > header { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 3px solid #292b2f; border-bottom: 1px solid #ddd9d2; }
+.asset-review-result > header { display: grid; grid-template-columns: 2fr 1fr auto; border-top: 3px solid #292b2f; border-bottom: 1px solid #ddd9d2; }
 .asset-review-result > header > div { padding: 16px; border-right: 1px solid #ddd9d2; }
 .asset-review-result > header > div:last-child { border-right: 0; }
 .asset-review-result > header span, .asset-review-result > header strong { display: block; }
 .asset-review-result > header span { color: #777; font-size: 11px; }
 .asset-review-result > header strong { margin-top: 6px; font-size: 20px; }
 .asset-review-result section { margin-top: 24px; }
+.asset-review-result blockquote { margin: 10px 0; padding: 8px 12px; border-left: 3px solid #ae9363; background: rgba(174, 147, 99, .08); line-height: 1.7; overflow-wrap: anywhere; }
 .asset-review-result h3 { font-size: 14px; }
 .asset-review-result section article { padding: 13px 0; border-top: 1px solid #e3ded7; }
 .asset-review-result section article > div { display: flex; align-items: center; gap: 8px; }

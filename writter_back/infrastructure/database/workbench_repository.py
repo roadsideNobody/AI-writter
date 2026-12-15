@@ -194,6 +194,18 @@ class WorkbenchRepository:
     def __init__(self, async_session):
         self.async_session = async_session
 
+    async def update_style_profile(self, tenant, novel, command):
+        from application.workbench.style import merge_profile
+
+        async with self.async_session() as session, session.begin():
+            row = await _lock_novel(session, UUID(tenant), UUID(str(novel)))
+            if row is None:
+                raise LookupError("作品不存在")
+            outline = row.total_outline or {}
+            brief = merge_profile(outline.get("creative_brief") or {}, row.novel_type, command)
+            row.total_outline = {**outline, "creative_brief": brief}
+            return brief
+
     async def conversations(self, tenant, novel):
         async with self.async_session() as session:
             rows = (await session.scalars(select(ConversationModel).where(*scope(ConversationModel, tenant, novel)).order_by(ConversationModel.updated_at.desc()))).all()

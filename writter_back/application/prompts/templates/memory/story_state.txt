@@ -34,8 +34,11 @@ $chapter_content
     "opening_type": "", "conflict_method": "", "resolution_method": "",
     "turn_type": "", "ending_mode": "", "motifs": []
   }],
+  "chapter_strand": "quest|fire|constellation",
+  "strand_history": [{"chapter": $chapter_number, "strand": "quest|fire|constellation"}],
   "updated_through_chapter": $chapter_number
 }
+三线记录（可选）：按本章实际重心只选一个值，quest 为主线、fire 为感情与人物羁绊、constellation 为世界观。合并旧记录，按章号递增保留最近 10 章，每章一条，缺失的旧章不补猜。
 角色动态弧光规则：每个核心角色必须维护 arc_stage（当前立场/成长阶段）、core_belief（当前执念或底线）与 last_shift_chapter（最近一次关系、立场、信念或关键筹码发生实质变化的整数章号）；若本章该角色未发生实质变化，必须保留旧的 last_shift_chapter，不得虚构更新。
 伏笔状态规则：必须原样保留旧状态中已被作者标记为 ignored（留白）的伏笔状态和 priority（major 主线必收 / minor 次要线索）；每条未回收 foreshadowing 尽量填写具体整数 target_chapter，已在本章回收的标记为 resolved。
 桥段去重指纹规则：recent_narrative_patterns 合并旧记录与本章实际表现，保留最近 6 章，准确概括本章真实的 opening_type（开场切入方式）、conflict_method（主要冲突模式）、resolution_method（主角破局手法）、ending_mode（章尾钩子类型），不得复制细纲中正文未体现的内容。

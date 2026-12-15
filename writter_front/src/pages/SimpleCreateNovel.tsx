@@ -10,13 +10,20 @@ import './workbench/workbench.css'
 interface SimpleCreationValues {
   title: string
   novel_type: string
+  subgenre?: string
+  narrative_pace?: string
   summary: string
+}
+
+function defaultsFor(profile?: GenreProfile) {
+  return { subgenre: profile?.subgenres[0]?.value, narrative_pace: 'balanced' }
 }
 
 export default function SimpleCreateNovel() {
   const navigate = useNavigate()
   const { message } = App.useApp()
   const [form] = Form.useForm<SimpleCreationValues>()
+  const novelType = Form.useWatch('novel_type', form)
   const [genres, setGenres] = useState<GenreProfile[]>([])
   const [presets, setPresets] = useState<PlanningPresetOption[]>([])
   const [selectedPreset, setSelectedPreset] = useState<string>('short')
@@ -32,12 +39,13 @@ export default function SimpleCreateNovel() {
       setGenres(profiles)
       setPresets(options.presets)
       if (plan) setSelectedPreset(plan.preset)
-      if (profiles[0]) form.setFieldValue('novel_type', profiles[0].value)
+      if (profiles[0]) form.setFieldsValue({ novel_type: profiles[0].value, ...defaultsFor(profiles[0]) })
     }).catch(() => { if (!controller.signal.aborted) setLoadError(true) })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
   }, [form])
 
+  const profile = genres.find((item) => item.value === novelType)
   const activePlan = presets.find((item) => item.preset === selectedPreset) || presets[0]
 
   const submit = async (values: SimpleCreationValues) => {
@@ -57,7 +65,9 @@ export default function SimpleCreateNovel() {
           total_chapters: activePlan.target_chapters,
           creative_brief: {
             core_premise: values.summary.trim(),
-            genre_context: { main_type: values.novel_type },
+            genre_context: {
+              main_type: values.novel_type, subgenre: values.subgenre, narrative_pace: values.narrative_pace,
+            },
           },
         },
       })
@@ -81,6 +91,9 @@ export default function SimpleCreateNovel() {
           </div>
           {loadError && <Alert type="error" showIcon title="创建选项读取失败，请确认服务可用后重试" />}
           {loading ? <Skeleton active paragraph={{ rows: 5 }} /> : <Form form={form} layout="vertical" requiredMark={false}
+            onValuesChange={(changed) => {
+              if (changed.novel_type) form.setFieldsValue(defaultsFor(genres.find((g) => g.value === changed.novel_type)))
+            }}
             onFinish={(values) => void submit(values)}>
             <Form.Item name="title" label="作品名" rules={[{ required: true, message: '请填写作品名' }]}>
               <Input size="large" maxLength={80} autoFocus placeholder="暂定名也可以" />
@@ -88,6 +101,14 @@ export default function SimpleCreateNovel() {
             <Form.Item name="novel_type" label="小说类型" rules={[{ required: true, message: '请选择小说类型' }]}>
               <Select size="large" options={genres.map((item) => ({ value: item.value, label: item.label }))} />
             </Form.Item>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 12 }}>
+              <Form.Item name="subgenre" label="细分流派（可选）">
+                <Select options={profile?.subgenres} placeholder="自动" />
+              </Form.Item>
+              <Form.Item name="narrative_pace" label="叙事节奏（可选）">
+                <Select options={profile?.pace_options} />
+              </Form.Item>
+            </div>
             {presets.length > 1 && (
               <Form.Item label="预期篇幅">
                 <Segmented

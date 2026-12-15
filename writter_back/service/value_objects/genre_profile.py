@@ -53,6 +53,8 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
             GenreOption("fair_play", "本格推理", "线索公平呈现，读者可同步推理。"),
             GenreOption("social_suspense", "社会派悬疑", "案件背后牵出制度、阶层或伦理压力。"),
             GenreOption("psychological_suspense", "心理悬疑", "认知偏差和心理防御推动谜团。"),
+            GenreOption("suspense_twist", "悬疑脑洞", "异常设定下仍能从已知线索推出答案。"),
+            GenreOption("female_suspense", "情感悬疑", "亲密关系中的隐瞒带来认知翻转。"),
         ),
         reader_experiences=(
             GenreOption("clue_puzzle", "线索推理", "持续获得可验证线索和误导。"),
@@ -78,6 +80,7 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
             GenreOption("space_opera", "星际冒险", "文明尺度上的探索、冲突和选择。"),
             GenreOption("ai_society", "AI社会", "智能系统改变身份、劳动和权力结构。"),
             GenreOption("wasteland_rebuild", "废土重建", "灾后秩序与资源分配重塑文明。"),
+            GenreOption("apocalypse_survival", "末世求生", "资源紧缺考验协作与底线。"),
         ),
         reader_experiences=(
             GenreOption("concept_wonder", "概念震撼", "核心设定带来新鲜认知冲击。"),
@@ -99,10 +102,13 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
         label="言情",
         description="以关系变化、情绪张力和亲密兑现驱动阅读期待。",
         subgenres=(
-            GenreOption("sweet_romance", "甜宠", "关系稳定升温，冲突服务亲密感。"),
+            GenreOption("sweet_romance", "甜宠日常", "关系稳定升温，冲突服务亲密感。"),
             GenreOption("slow_burn_romance", "慢热拉扯", "用误解、克制和试探推动关系。"),
             GenreOption("second_chance", "破镜重圆", "旧伤和新选择共同考验复合可能。"),
-            GenreOption("workplace_romance", "职场情感", "职业利益与私人情感交叉施压。"),
+            GenreOption("workplace_romance", "职场婚恋", "职业利益与私人情感交叉施压。"),
+            GenreOption("modern_twist_romance", "现言脑洞", "时间回溯、读心或规则恋爱考验真心。"),
+            GenreOption("ancient_romance", "古言宅斗", "家族礼法和姻缘选择互相牵动。"),
+            GenreOption("republic_romance", "民国言情", "时代变局逼迫恋人取舍。"),
         ),
         reader_experiences=(
             GenreOption("emotional_tension", "情感拉扯", "靠潜台词、误判和选择制造张力。"),
@@ -124,10 +130,12 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
         label="奇幻",
         description="用异世界规则、奇观探索和命运选择建立史诗感。",
         subgenres=(
-            GenreOption("epic_fantasy", "史诗奇幻", "多势力和命运主线逐卷展开。"),
+            GenreOption("epic_fantasy", "西幻史诗", "多势力和命运主线逐卷展开。"),
             GenreOption("dark_fantasy", "暗黑奇幻", "力量诱惑伴随道德和生存代价。"),
-            GenreOption("magic_academy", "学院魔法", "学习、竞争和规则探索并进。"),
+            GenreOption("magic_academy", "学院流", "学习、竞争和规则探索并进。"),
             GenreOption("portal_fantasy", "异世穿越", "外来视角冲击陌生秩序。"),
+            GenreOption("high_martial", "高武升级", "修炼与实战检验成长。"),
+            GenreOption("cthulhu_mystery", "克苏鲁诡秘", "认知越过边界就要付出代价。"),
         ),
         reader_experiences=(
             GenreOption("wonder_exploration", "奇观探索", "持续发现陌生规则和地域。"),
@@ -153,6 +161,7 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
             GenreOption("sect_conflict", "门派争斗", "师承、规矩和利益冲突交错。"),
             GenreOption("wuxia_mystery", "侠义探案", "江湖规则中追索真相。"),
             GenreOption("martial_growth", "武学成长", "招式、心性和江湖责任共同升级。"),
+            GenreOption("wandering_knight", "浪迹江湖", "行走各地，在人情与道义间做选择。"),
         ),
         reader_experiences=(
             GenreOption("chivalric_choice", "侠义选择", "义利之间做出有代价的判断。"),
@@ -174,10 +183,11 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
         label="仙侠",
         description="以境界体系、道心考验和资源争夺推动长期升级。",
         subgenres=(
-            GenreOption("cultivation_progression", "修仙升级", "境界突破和资源争夺递进。"),
+            GenreOption("cultivation_progression", "凡人修仙", "境界突破和资源争夺递进。"),
             GenreOption("sect_survival", "宗门求存", "宗门利益与个人道途互相牵制。"),
             GenreOption("daoheart_trial", "道心问道", "力量增长伴随价值考验。"),
             GenreOption("immortal_politics", "仙门权谋", "仙门秩序、血脉和资源暗战。"),
+            GenreOption("cautious_longevity", "苟道长生", "用时间积累与避险换取长生。"),
         ),
         reader_experiences=(
             GenreOption("level_payoff", "升级兑现", "突破带来能力和地位变化。"),
@@ -199,7 +209,11 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
         label="都市",
         description="以现实资源、人情规则和身份差制造现代冲突。",
         subgenres=(
-            GenreOption("workplace_game", "职场博弈", "组织规则和职业利益持续施压。"),
+            GenreOption("urban_brainhole", "都市脑洞/系统", "新能力改变现实困局。"),
+            GenreOption("urban_daily", "都市日常/种田", "经营生活带来点滴收获。"),
+            GenreOption("livestream", "直播文", "镜头内外的反差改变舆论。"),
+            GenreOption("era_realistic", "年代现实", "时代机会改变家庭与个人命运。"),
+            GenreOption("workplace_game", "职场商战", "组织规则和职业利益持续施压。"),
             GenreOption("urban_power", "都市异能", "异常能力进入现实秩序。"),
             GenreOption("family_business", "家族商战", "亲缘、资本和声誉互相牵制。"),
             GenreOption("realistic_emotion", "现实情感", "生活压力推动关系变化。"),
@@ -228,6 +242,8 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
             GenreOption("historical_turn", "历史转折", "人物卷入关键时代节点。"),
             GenreOption("war_strategy", "战争谋略", "补给、地形和军心决定胜负。"),
             GenreOption("commoner_rise", "小人物逆袭", "阶层缝隙中争取生存和尊严。"),
+            GenreOption("historical_brainhole", "架空种田/基建", "技术与组织改变民生。"),
+            GenreOption("spy_war", "谍战风云", "身份与信任在信息差中反复受考验。"),
         ),
         reader_experiences=(
             GenreOption("institution_pressure", "制度压力", "时代规则限制每个选择。"),
@@ -253,6 +269,7 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
             GenreOption("folk_horror", "民俗怪谈", "地方禁忌和仪式规则制造恐惧。"),
             GenreOption("psychological_horror", "心理惊悚", "感知不可靠和心理裂缝升级。"),
             GenreOption("survival_escape", "逃生求生", "资源耗尽与追逐压力推进剧情。"),
+            GenreOption("urban_legend", "都市传说", "熟悉的街区逐步出现异样。"),
         ),
         reader_experiences=(
             GenreOption("safety_loss", "安全感剥夺", "熟悉秩序逐步失效。"),
@@ -278,6 +295,7 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
             GenreOption("workplace_comedy", "职场喜剧", "组织规则和个人执念互相碰撞。"),
             GenreOption("family_comedy", "家庭喜剧", "亲密关系里的误会和和解。"),
             GenreOption("absurd_adventure", "荒诞冒险", "荒诞事件仍遵守内部因果。"),
+            GenreOption("campus_comedy", "校园喜剧", "同窗相处的反差与成长。"),
         ),
         reader_experiences=(
             GenreOption("contrast_laugh", "反差笑点", "身份、语气或行动预期被反转。"),
@@ -292,6 +310,42 @@ GENRE_PROFILES: tuple[GenreProfile, ...] = (
             "chapter_focus": "每章建立、升级或回收一个包袱，并推动实际状态变化。",
             "review_focus": "检查笑点机制、误会链和剧情推进是否互相绑定。",
             "avoid_solutions": ["只写段子", "低级谐音堆砌", "无后果误会", "人物降智"],
+        },
+    ),
+    GenreProfile(
+        value=NovelType.MYSTERY_RULES.value, label="无限流/怪谈",
+        description="由异常规则、有限信息和通关代价推动求生。",
+        subgenres=(
+            GenreOption("rules_horror", "规则怪谈", "从矛盾守则中辨认生路。"),
+            GenreOption("infinite_flow", "无限副本", "跨副本积累能力与线索。"),
+            GenreOption("survival_game", "逃生游戏", "资源和期限迫使团队取舍。"),
+            GenreOption("folk_taboo", "民俗怪谈", "地方习俗背后藏着禁忌。"),
+            GenreOption("time_loop_escape", "循环逃生", "每次重来验证一个新变量。"),
+        ),
+        reader_experiences=(GenreOption("rule_discovery", "破解规则"), GenreOption("narrow_escape", "绝处逢生")),
+        pace_options=PACE_OPTIONS,
+        prompt_axes={
+            "reader_promise": "读者能凭已知信息推断下一步生路。", "plot_engine": "观察异常、验证猜想、承担代价。",
+            "style_constraints": "以具体反常细节制造不安。", "chapter_focus": "验证或排除一种推断。",
+            "review_focus": "检查规则、例外和代价是否有据可查。", "avoid_solutions": ["临时改规则", "无条件重置"],
+        },
+    ),
+    GenreProfile(
+        value=NovelType.GAME_ESPORTS.value, label="游戏/电竞",
+        description="用竞技对抗、策略变化和团队磨合兑现成长。",
+        subgenres=(
+            GenreOption("esports_pro", "职业电竞", "职业赛场的协作和临场判断。"),
+            GenreOption("vrmmo_strategy", "网游攻略", "用机制理解突破关卡。"),
+            GenreOption("sports_arena", "体育竞技", "训练积累在赛场见分晓。"),
+            GenreOption("global_dungeon", "全民副本", "副本资源重塑社会分工。"),
+            GenreOption("game_livestream", "游戏直播", "操作与观众预期形成反差。"),
+        ),
+        reader_experiences=(GenreOption("outplay", "战术反转"), GenreOption("team_growth", "团队成长")),
+        pace_options=PACE_OPTIONS,
+        prompt_axes={
+            "reader_promise": "让读者看懂关键决策如何改变胜负。", "plot_engine": "对局目标、资源取舍和对手反制交替推进。",
+            "style_constraints": "通过局势变化解释术语。", "chapter_focus": "用一次决策检验训练或默契。",
+            "review_focus": "核对赛制、比分和能力边界。", "avoid_solutions": ["对手降智", "数据刷屏"],
         },
     ),
 )

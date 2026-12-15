@@ -95,3 +95,22 @@ async def test_http_workbench_does_not_reveal_another_tenants_novel(api_workbenc
     for suffix in ("/overview", f"/conversations/{uuid4()}", "/search?q=青玉剑"):
         response = await client.get(base + suffix)
         assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_http_workbench_style_profile_partial_update_keeps_genre_and_rules(api_workbench):
+    client, _, provider, base = api_workbench
+    url = base + "/style-profile"
+    original = await client.get(url)
+    assert original.status_code == 200 and original.json()["style_rules"] == []
+    result = await client.put(url, json={
+        "style_rules": [" 留白 ", "留白"], "style_sample": "旧样章",
+        "subgenre": "fair_play", "narrative_pace": "episodic",
+    })
+    assert result.status_code == 200 and result.json()["style_rules"] == ["留白"]
+    patch = await client.put(url, json={"style_sample": "雨" * 1300})
+    assert patch.status_code == 200
+    assert (await client.get(url)).json() == {**result.json(), "style_sample": "雨" * 1200}
+    invalid = await client.put(url, json={"subgenre": "sweet_romance"})
+    assert invalid.status_code == 409 and (await client.get(url)).json() == patch.json()
+    assert provider.stream_calls == provider.structured_calls == 0

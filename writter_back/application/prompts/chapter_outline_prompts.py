@@ -91,6 +91,7 @@ def _append_outline_addons(
     chapter_index: int,
     memory_context: str,
     character_identities: list[dict],
+    novel_type: str,
 ) -> str:
     if total_outline.get("author_config", {}).get("author_mode") == "autonomous_v1":
         prompt += "\n" + render_prompt(
@@ -106,7 +107,7 @@ def _append_outline_addons(
             _infer_outline_phase(total_outline, chapter_index),
             chapter_index,
             total,
-            main_plot.get("ending_contract"),
+            main_plot.get("ending_contract"), novel_type=novel_type,
         ),
         character_arc_guidance_block(memory_context, chapter_index),
         recent_tropes_guard_block(memory_context),
@@ -159,7 +160,7 @@ def build_chapter_outline_prompt(
         reader_contract_requirements=reader_contract_outline_rules(chapter_index),
     )
     return _append_outline_addons(
-        prompt, total_outline, chapter_index, memory_context, values["character_identities"]
+        prompt, total_outline, chapter_index, memory_context, values["character_identities"], novel_type
     )
 
 

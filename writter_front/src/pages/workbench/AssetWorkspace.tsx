@@ -36,6 +36,7 @@ import { workbenchApi, workbenchErrorMessage } from '@/api/workbench'
 import type { ChapterSummary, NovelResponse } from '@/types/novel'
 import type {
   AdoptionAcceptance,
+  AssetReviewIssue,
   WorkbenchAsset,
   WorkbenchAssetKind,
   WorkbenchSource,
@@ -268,22 +269,59 @@ function SourceDrawer({ sources, available, open, onClose }: {
   </Drawer>
 }
 
+function isBlocking(issue: AssetReviewIssue) {
+  return issue.priority_action === 'must_fix' && !issue.issue_resolved && issue.evidence_valid === true
+}
+
+function dimension(issue: AssetReviewIssue) {
+  const labels: Record<string, string> = {
+    clarity: '反谜语人', realism: '现实常识', consistency: '连续性', continuity: '连续性', character: '人物一致',
+    logic: '情节逻辑', plot_hole: '情节漏洞', padding: '冗余', pacing: '节奏', voice: '人物口吻', cliche: '套话',
+    power_system: '能力边界', tension_gap: '张力', genre_promise: '题材兑现', trope_misuse: '桥段', genre_logic: '题材逻辑',
+  }
+  const text = `${issue.dimension ?? ''} ${issue.description ?? ''}`
+  if (/反谜语人|前提不清|难以理解|缺少交代|归属不明/.test(text)) return '反谜语人'
+  if (/现实常识|法理|现实流程|不合常理/.test(text)) return '现实常识'
+  return labels[String(issue.dimension)] ?? labels[String(issue.type)] ?? '编辑建议'
+}
+
+function reviewSummary(issues: AssetReviewIssue[]) {
+  const active = issues.filter((issue) => !issue.issue_resolved)
+  return `阻断 ${active.filter(isBlocking).length} 项 · ${active.length} 个问题`
+}
+
+function ReviewPreview({ asset }: { asset: WorkbenchAsset }) {
+  const review = asset.review
+  if (!review) return <small>v{asset.version} · {reviewLabel(asset)}</small>
+  const issues = review.issues.filter((issue) => !issue.issue_resolved)
+  const first = issues.find(isBlocking) ?? issues.find((issue) => issue.evidence) ?? issues[0]
+  const score = formatScore(review.gate.score)
+  return <>
+    <small>{reviewSummary(issues)}</small>
+    {first && <p><Tag>{dimension(first)}</Tag>{first.evidence && first.evidence_valid !== false ? `“${first.evidence}”` : first.description}</p>}
+    <small>v{asset.version} · {reviewLabel(asset)} {score && <Tag>{score} 分</Tag>}</small>
+  </>
+}
+
 function ReviewDrawer({ asset, onClose, onRepairIssue }: {
   asset?: WorkbenchAsset
   onClose: () => void
   onRepairIssue?: (asset: WorkbenchAsset, issue: NonNullable<WorkbenchAsset['review']>['issues'][number]) => void
 }) {
   const review = asset?.review
-  const decision = review?.gate.decision === 'pass' ? '通过' : review?.gate.decision || '待处理'
+  const ordered = [...(review?.issues ?? [])].sort((a, b) => Number(isBlocking(b)) - Number(isBlocking(a)))
+  const decisions: Record<string, string> = { pass: '通过', patch: '局部修订', refactor: '结构调整', human_review: '待人工复核' }
+  const decision = decisions[review?.gate.decision ?? ''] ?? '待处理'
   return <Drawer title="章节审阅结果" open={Boolean(asset)} onClose={onClose} size="large">
     {review ? <div className="asset-review-result">
-      <header><div><span>审阅结论</span><strong>{decision}</strong></div>
-        <div><span>质量分</span><strong>{formatScore(review.gate.score) ?? '—'}</strong></div>
-        <div><span>资产版本</span><strong>v{review.asset_version}</strong></div></header>
-      <section><h3>审阅问题</h3>{review.issues.length ? review.issues.map((issue, index) => <article key={index}>
-        <div><Tag color={issue.severity === 'high' ? 'error' : issue.severity === 'medium' ? 'warning' : 'default'}>{issue.severity || 'issue'}</Tag>
+      <header><div><span>审阅批注</span><strong>{reviewSummary(ordered)}</strong></div>
+        <div><span>v{review.asset_version} · {decision}</span></div>
+        <div><span>参考分</span><Tag>{formatScore(review.gate.score) ?? '—'}</Tag></div></header>
+      <section><h3>审阅问题</h3>{ordered.length ? ordered.map((issue, index) => <article key={index}>
+        <div><Tag color={isBlocking(issue) ? 'error' : 'default'}>{issue.issue_resolved ? '已解决' : isBlocking(issue) ? '阻断' : '建议'}</Tag>
+          <Tag color="blue">{dimension(issue)}</Tag>
           <strong>{issue.description || '未命名问题'}</strong></div>
-        {issue.evidence && <p>{issue.evidence}</p>}{issue.suggestion && <small>{issue.suggestion}</small>}
+        {issue.evidence && <blockquote>{issue.evidence_valid === false ? '待核对摘录' : '原文'}：“{issue.evidence}”</blockquote>}{issue.suggestion && <small>{issue.suggestion}</small>}
         {asset && onRepairIssue && <div style={{ marginTop: 8 }}>
           <Button size="small" type="primary" ghost onClick={() => { onRepairIssue(asset, issue); onClose() }}>按此建议修复</Button>
         </div>}
@@ -453,14 +491,13 @@ export function AssetWorkspace({
         <div className="asset-list" aria-live="polite">
           {filteredAssets.length ? filteredAssets.map((asset) => {
             const isActiveCanvas = activeCanvasAssetId === asset.id
-            const reviewScore = formatScore(asset.review?.gate?.score)
             return <article className={`asset-row${isActiveCanvas ? ' canvas-active' : ''}`} key={asset.id}>
               <Checkbox aria-label={`引用资产 ${asset.title}`} checked={selectedSet.has(asset.id)}
                 onChange={(event) => toggle(asset.id, event.target.checked)} />
               <div className="asset-copy">
                 <header><strong>{asset.title}</strong><Tag>{kindLabel(asset.kind)}</Tag></header>
                 <p>{asset.content}</p>
-                <small>v{asset.version} · {reviewLabel(asset)}{reviewScore !== undefined ? ` (${reviewScore}分)` : ''}</small>
+                <ReviewPreview asset={asset} />
               </div>
               <Dropdown trigger={['click']} menu={{ items: [
                 { key: 'edit', icon: <EditOutlined />, label: '编辑', onClick: () => setEditing(asset) },

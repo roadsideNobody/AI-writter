@@ -12,7 +12,9 @@ from application.narrative_guards import (
     selected_foreshadowing_block,
     story_phase_guidance_block,
 )
+from application.prompts.genre_strategy import genre_strategy_block
 from application.prompts.template_loader import render_prompt
+from application.workbench.style import style_anchor
 
 NEXT_CHAPTER_BEATS_SCHEMA: dict[str, Any] = {
     "title": "string",
@@ -85,8 +87,25 @@ def _due_items(story_ledger: dict[str, Any], chapter_number: int) -> list[dict[s
     return result[:6]
 
 
+def _pacing_tuning(focus: str, hook: str, budget: str, phase: str) -> str:
+    priorities = {"quest": "推进主线目标", "fire": "感情与人物羁绊", "transition": "过渡休整与余波"}
+    endings = {"emotion": "情绪余韵", "desire": "未竟心愿", "choice": "关键抉择", "crisis": "危机迫近"}
+    ending = "兑现承诺，自然收官" if phase == "finale" else endings.get(hook, "自动，顺应题材与阶段")
+    length = "4000–5000 字，充分展开" if budget == "rich" else "2500–3200 字，轻快紧凑"
+    return f"本章侧重：{priorities.get(focus, '自然承接前文')}；章尾：{ending}。\n按正文 {length} 安排场次，避免注水。"
+
+
+def _beat_state(story_ledger: dict, memory_context: str) -> tuple[str, str]:
+    ledger_keys = ("characters", "foreshadowing", "recent_narrative_patterns")
+    has_ledger = any(story_ledger.get(key) for key in ledger_keys)
+    state_json = json.dumps({k: v for k, v in story_ledger.items() if k != "strand_hint"}, ensure_ascii=False)
+    state_source = state_json if has_ledger else memory_context
+    return state_json, state_source
+
+
 def _render_beats_prompt(
     *,
+    pacing_tuning: str,
     novel_type: str,
     title: str,
     chapter_number: int,
@@ -101,23 +120,26 @@ def _render_beats_prompt(
     selected_foreshadowing_ids: list[str] | None,
     used_titles: list[str] | None = None,
     discussion_excerpt: str = "",
+    creative_brief: dict | None = None,
 ) -> str:
-    has_ledger = bool(
-        story_ledger.get("characters")
-        or story_ledger.get("foreshadowing")
-        or story_ledger.get("recent_narrative_patterns")
-    )
-    state_json = json.dumps(story_ledger, ensure_ascii=False)
-    state_source = state_json if has_ledger else memory_context
+    novel_type = novel_type or "suspense"
+    track = "romance" if novel_type == "romance" else "plot"
+    state_json, state_source = _beat_state(story_ledger, memory_context)
     titles_text = "、".join(t.strip() for t in (used_titles or []) if str(t).strip()) or "（暂无）"
     return render_prompt(
         "chapter/workbench_beats_v1.txt",
         include_active_rules=False,
-        novel_type=novel_type or "suspense",
+        novel_type=novel_type,
+        pacing_tuning=pacing_tuning, style_anchor=style_anchor(creative_brief),
+        strand_hint=story_ledger.get("strand_hint") or "",
+        genre_strategy=genre_strategy_block(novel_type, creative_brief, stage="chapter_outline"),
+        genre_beat_rules=render_prompt(f"chapter/workbench_beats_{track}_rules_v1.txt", include_active_rules=False),
         title=title or "未命名作品",
         chapter_number=chapter_number,
-        phase_guidance=story_phase_guidance_block(story_phase, chapter_number, total_chapters, ending_contract),
-        guidance=guidance.strip() or "按当前主线和人物处境自然推进，突出人际交锋与即时压力。",
+        phase_guidance=story_phase_guidance_block(
+            story_phase, chapter_number, total_chapters, ending_contract, novel_type=novel_type,
+        ),
+        guidance=guidance.strip() or "按当前主线和人物处境自然推进。",
         settings_excerpt=compact_text(settings_text, 2400) or "暂无固定设定",
         story_ledger=project_story_state(state_json, 2400) or "暂无历史故事账本",
         character_arc_guidance=character_arc_guidance_block(state_source, chapter_number) or "（首章或暂无弧光停滞记录）",
@@ -149,14 +171,17 @@ async def generate_next_chapter_beats(
     selected_foreshadowing_ids: list[str] | None = None,
     used_titles: list[str] | None = None,
     discussion_excerpt: str = "",
+    creative_brief: dict | None = None,
+    chapter_focus: str = "auto", hook_preference: str = "auto", word_budget: str = "crisp",
 ) -> dict[str, Any]:
     """Generate 3-4 editable scene beat cards with arc, trope, and phase guards."""
     prompt = _render_beats_prompt(
+        pacing_tuning=_pacing_tuning(chapter_focus, hook_preference, word_budget, story_phase),
         novel_type=novel_type, title=title, chapter_number=chapter_number, guidance=guidance,
         settings_text=settings_text, story_ledger=story_ledger, memory_context=memory_context,
         previous_tail=previous_tail, story_phase=story_phase, total_chapters=total_chapters,
         ending_contract=ending_contract, selected_foreshadowing_ids=selected_foreshadowing_ids,
-        used_titles=used_titles, discussion_excerpt=discussion_excerpt,
+        used_titles=used_titles, discussion_excerpt=discussion_excerpt, creative_brief=creative_brief,
     )
     raw = await llm.structured_generate(prompt=prompt, schema=NEXT_CHAPTER_BEATS_SCHEMA, temperature=0.65, max_attempts=2)
     beats = _normalize_beats(raw.get("beats"))
@@ -165,6 +190,7 @@ async def generate_next_chapter_beats(
     return {
         "chapter_number": chapter_number,
         "story_phase": story_phase,
+        "chapter_focus": chapter_focus, "hook_preference": hook_preference, "word_budget": word_budget,
         "title": str(raw.get("title") or f"第 {chapter_number} 章").strip(),
         "chapter_goal": str(raw.get("chapter_goal") or "").strip(),
         "beats": beats,

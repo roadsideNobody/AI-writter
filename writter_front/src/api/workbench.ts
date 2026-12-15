@@ -16,6 +16,7 @@ import type {
   SpanPatchResponse,
   StoryLedgerResponse,
   StoryPhase,
+  StyleProfile,
   WorkbenchAsset,
   WorkbenchConversation,
   WorkbenchJob,
@@ -102,6 +103,10 @@ export const workbenchApi = {
     headers: { 'Idempotency-Key': idempotencyKey },
     timeout: 600_000,
   })),
+  getStyleProfile: (novelId: string, signal?: AbortSignal) =>
+    data<StyleProfile>(apiClient.get(`${path(novelId)}/style-profile`, { signal })),
+  updateStyleProfile: (novelId: string, payload: Partial<StyleProfile>) =>
+    data<StyleProfile>(apiClient.put(`${path(novelId)}/style-profile`, payload)),
   storyLedger: (novelId: string, signal?: AbortSignal) =>
     data<StoryLedgerResponse>(apiClient.get(`${path(novelId)}/story-ledger`, { signal })),
   updateStoryPhase: (novelId: string, payload: { story_phase: StoryPhase; target_chapters?: number }) =>

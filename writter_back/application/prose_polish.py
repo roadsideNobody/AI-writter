@@ -13,18 +13,40 @@ from application.prompts.template_loader import render_prompt
 
 AI_CLICHES: tuple[str, ...] = (
     "眼中闪过一丝",
-    "嘴角勾起",
+    "嘴角勾起一抹弧度",
     "空气仿佛凝固",
     "深吸一口气",
     "心中暗道",
     "不由得",
     "真正的考验才刚刚开始",
-    "命运的齿轮",
+    "命运的齿轮开始转动",
     "眸色一沉",
     "指尖微微泛白",
     "呼吸一滞",
     "一丝不易察觉",
     "仿佛时间在这一刻静止",
+    "瞳孔微缩",
+    "嘴角微微上扬",
+    "眉头微蹙",
+    "神色一凝",
+    "心头一跳",
+    "心中一凛",
+    "由此可见",
+    "总而言之",
+    "某种程度上",
+    "归根结底",
+    "眼底闪过一抹",
+    "眸中闪过一丝",
+    "心中掀起惊涛骇浪",
+    "时间仿佛凝固",
+    "空气中弥漫着一股",
+    "不容置疑的语气",
+    "一股莫名的情绪",
+    "心中升起一股",
+    "说时迟那时快",
+    "这一切才刚刚开始",
+    "殊不知此刻",
+    "毫无疑问的是",
 )
 
 SPAN_MODE_GUIDANCE: dict[str, str] = {
@@ -61,6 +83,40 @@ def _cliche_hits(content: str) -> list[dict[str, Any]]:
     return hits
 
 
+_ADVERBS = re.compile(r"缓缓|淡淡|微微|轻轻|静静|默默|暗暗")
+_TAG = r"(?:说道|淡淡道|冷冷道|沉声道|轻声道|开口道|问道)"
+_BEFORE = re.compile(rf"{_TAG}[：:，,]?\s*$")
+_AFTER = re.compile(rf"^\s*[\u4e00-\u9fff]{{0,6}}{_TAG}(?=[。！？.!?]|$)")
+
+
+def _tagged_dialogues(text: str) -> int:
+    return sum(1 for m in _DIALOGUE_PATTERN.finditer(text)
+               if _BEFORE.search(text[max(0, m.start() - 12):m.start()])
+               or _AFTER.search(text[m.end():m.end() + 14]))
+
+
+def _rhythm_warnings(content: str, words: int, dialogues: int) -> list[str]:
+    warnings = []
+    if words >= 500 and len(_ADVERBS.findall(content)) * 1000 > 5 * words:
+        warnings.append("万能副词过密，删去多余修饰，用具体动作表现轻重快慢。")
+    if dialogues >= 6 and _tagged_dialogues(content) * 100 > 45 * dialogues:
+        warnings.append("对话标签过密，建议用前置动作引出对白。")
+    streak = longest = largest = 0
+    for line in content.splitlines():
+        paragraph = re.sub(r"\s+", "", line)
+        if not paragraph:
+            continue
+        size = 0 if _DIALOGUE_PATTERN.search(paragraph) else len(paragraph)
+        largest = max(largest, size)
+        streak = streak + 1 if 0 < size < 18 else 0
+        longest = max(longest, streak)
+    if largest > 220:
+        warnings.append("存在超过 220 字的纯叙述砖头段，建议按动作或视角变化拆段。")
+    if longest >= 6:
+        warnings.append("连续短段形成电报换行体，建议合并相连的叙述，保留有意停顿。")
+    return warnings
+
+
 def _build_warnings(
     word_count: int,
     dialogue_count: int,
@@ -86,9 +142,13 @@ def analyze_prose_readability(content: str) -> dict[str, Any]:
     word_count = len(re.sub(r"\s+", "", content))
     dialogue_count, dialogue_ratio, first_dialogue, longest_gap = _dialogue_stats(content)
     cliches = _cliche_hits(content)
+    total = sum(item["count"] for item in cliches)
+    if total < 3 or total * 1000 <= 2 * word_count:
+        cliches = []
     warnings = _build_warnings(
         word_count, dialogue_count, first_dialogue, longest_gap, cliches
     )
+    warnings.extend(_rhythm_warnings(content, word_count, dialogue_count))
     return {
         "word_count": word_count,
         "dialogue_count": dialogue_count,

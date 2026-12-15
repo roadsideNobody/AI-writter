@@ -1,3 +1,4 @@
 [PROMPT_VERSION:$PROMPT_VERSION]
 【原创命名与反套壳约束】
 $originality_guard
+$genre_guard

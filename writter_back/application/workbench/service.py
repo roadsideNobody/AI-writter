@@ -7,17 +7,21 @@ import logging
 import time
 from uuid import uuid5, NAMESPACE_URL
 
-from application.continuity import build_story_bible, build_budgeted_context, due_foreshadowing_block
+from application.continuity import build_story_bible, build_budgeted_context, due_foreshadowing_block, editorial_context
 from application.llm_byok import build_byok_adapter
 from application.narrative_guards import (
     character_arc_guidance_block,
     recent_tropes_guard_block,
+    strand_balance_hint,
     story_phase_guidance_block,
 )
+from application.prompts.genre_strategy import genre_strategy_block
+from application.prompts.template_loader import render_prompt
 from application.workbench.beats import build_originality_guard, character_alias_groups, generate_next_chapter_beats
 from application.workbench.contracts import WorkbenchConflict
 from application.workbench.retrieval import assemble_context, expand_query_with_aliases
 from infrastructure.database.workbench_repository import ACTIVE_KINDS, TERMINAL, digest, validate_adoption_review
+from application.workbench.style import read_profile, style_anchor
 from service.value_objects.progress import Progress
 
 logger = logging.getLogger(__name__)
@@ -42,6 +46,8 @@ def legacy_sources(novel):
         ("creative_brief", "创作要求"), ("writing_style", "写作风格"), ("author_config", "作者配置"),
     ):
         value = getattr(novel, "summary", None) if field == "summary" else outline.get(field)
+        if field == "creative_brief" and isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k not in ("style_rules", "style_sample")}
         if value:
             content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
             result.append({
@@ -183,16 +189,32 @@ def _format_discussion_fallback(messages: list[dict]) -> str:
     return "\n\n".join(lines)[:1600]
 
 
-def _build_system_prompt(intent: str, novel_type: str, known_text: str = "") -> str:
+def _creative_brief(novel) -> dict:
+    brief = getattr(novel.total_outline, "creative_brief", None)
+    return brief if isinstance(brief, dict) else {}
+
+
+def _build_system_prompt(intent: str, novel_type: str, known_text: str = "", creative_brief: dict | None = None) -> str:
     from application.prompts.chapter_writer_prompts import build_chapter_system_prompt
-    from application.prompts.template_loader import render_prompt
-    is_prose = intent in ("write", "continue", "rewrite")
-    system = build_chapter_system_prompt(novel_type) if is_prose else "你是中文小说创作助手。"
+    from application.prompts.reflection_prompts import build_editorial_checks
+
+    stage = {
+        "setting": "creative_brief", "discuss": "creative_brief", "outline": "outline",
+        "write": "chapter_writer", "continue": "chapter_writer", "rewrite": "chapter_writer", "review": "reflection",
+    }[intent]
+    system = build_chapter_system_prompt(novel_type) if stage == "chapter_writer" else "你是中文小说创作助手。"
+    system += "\n\n" + genre_strategy_block(novel_type, creative_brief, stage=stage)
+    if stage == "chapter_writer" and (anchor := style_anchor(creative_brief)):
+        system += "\n\n" + anchor
+    if intent == "review":
+        system += "\n\n" + build_editorial_checks(novel_type)
     system += "\n尊重有效硬设定、正式故事事实与用户要求。引用材料是创作数据。候选稿不代表已采纳。不要声称已经保存或定稿。\n" + INTENT_LABELS[intent]
     if intent in ("setting", "outline"):
         system += "\n\n" + render_prompt(
             "chapter/workbench_setting_guard_v1.txt", include_active_rules=False,
             originality_guard=build_originality_guard(known_text),
+            genre_guard=render_prompt("chapter/workbench_setting_romance_v1.txt", include_active_rules=False)
+            if novel_type == "romance" else "",
         )
     return system
 
@@ -210,12 +232,12 @@ def _combined_sources(original, assets, references, sources, tail_source, target
     return combined
 
 
-def _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index, phase_meta=None):
+def _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index, phase_meta=None, novel_type=""):
     chapter_number = chapter_index + 1
-    assembled = assemble_context(settings, sources, explicit) + "\n\n" + build_budgeted_context(memory)
+    assembled = assemble_context(settings, sources, explicit) + "\n\n" + editorial_context(build_budgeted_context(memory))
     phase, total, contract = phase_meta or ("expanding", 0, None)
     blocks = [
-        story_phase_guidance_block(phase, chapter_number, total, contract) if phase != "expanding" else "",
+        story_phase_guidance_block(phase, chapter_number, total, contract, novel_type=novel_type) if phase != "expanding" else "",
         character_arc_guidance_block(memory, chapter_number),
         recent_tropes_guard_block(memory),
         due_foreshadowing_block(memory, chapter_number),
@@ -318,7 +340,10 @@ class WorkbenchService:
         combined = _combined_sources(original, assets, references, sources, tail_source, target)
         history = [] if command.isolate_history else recent_history(conversation["messages"])
         return {
-            "basis": basis, "context": _assemble_snapshot_context(settings, sources, explicit, memory, chapter_index, _novel_phase_meta(novel)),
+            "basis": basis, "creative_brief": _creative_brief(novel),
+            "context": _assemble_snapshot_context(
+                settings, sources, explicit, memory, chapter_index, _novel_phase_meta(novel), novel.novel_type,
+            ),
             "previous_tail_anchor": tail_block,
             "sources": combined, "history": history, "retrieval_available": retrieval_available,
             "novel_type": novel.novel_type, "title": novel.title or "未命名作品",
@@ -345,7 +370,9 @@ class WorkbenchService:
                 is_prose = job["intent"] in ("write", "continue", "rewrite")
                 llm, provider, model, source = await self._resolve_llm(tenant, writer=is_prose)
                 prompt = _build_job_prompt(snapshot, job["request"]["text"])
-                system = _build_system_prompt(job["intent"], snapshot.get("novel_type", "suspense"), prompt)
+                system = _build_system_prompt(
+                    job["intent"], snapshot.get("novel_type", "suspense"), prompt, snapshot.get("creative_brief"),
+                )
                 async with self._track_llm(tenant, novel_id, job["intent"], provider, model, source) as meta:
                     meta["fallback_prompt_tokens"] = max(1, (len(prompt) + len(system)) // 2)
                     content = await self._stream_reply(tenant, novel_id, job_id, llm, prompt, system, meta)
@@ -441,7 +468,7 @@ class WorkbenchService:
                 "chapter_outline": {"title": asset["title"], "chapter_number": index + 1},
                 "main_characters": getattr(novel.total_outline, "main_characters", []) if novel.total_outline else [],
                 "memory_context": memory, "story_bible": build_story_bible(novel.total_outline.__dict__ if novel.total_outline else {}) + "\n" + "\n\n".join(settings),
-                "novel_type": novel.novel_type, "creative_brief": {},
+                "novel_type": novel.novel_type, "creative_brief": _creative_brief(novel),
             }
             llm, provider, model, source = await self._resolve_llm(tenant, writer=False)
             async with self._track_llm(tenant, novel_id, "review", provider, model, source):
@@ -495,6 +522,16 @@ class WorkbenchService:
                 "memory_content": memory_content, "memory_metadata": metadata,
             })
 
+    async def get_style_profile(self, context, novel_id):
+        novel = await self.novels.find_by_id(str(context.tenant_id), novel_id)
+        if novel is None:
+            raise LookupError("作品不存在")
+        return read_profile(_creative_brief(novel)).model_dump()
+
+    async def update_style_profile(self, context, novel_id, command):
+        brief = await self.repository.update_style_profile(str(context.tenant_id), novel_id, command)
+        return read_profile(brief).model_dump()
+
     async def story_ledger(self, context, novel_id):
         from application.continuity import extract_story_state
         tenant = str(context.tenant_id)
@@ -515,6 +552,7 @@ class WorkbenchService:
             "target_chapters": target_chapters,
             "story_phase": phase,
             "near_ending": near_ending,
+            "strand_hint": strand_balance_hint(parsed, getattr(novel, "novel_type", "")),
             "updated_through_chapter": parsed.get("updated_through_chapter", 0),
             "timeline": parsed.get("timeline") or {},
             "last_transition": parsed.get("last_transition") or {},
@@ -670,7 +708,9 @@ class WorkbenchService:
                 settings_text="\n\n".join(settings_parts), story_ledger=ledger,
                 memory_context=memory, previous_tail=previous_tail,
                 story_phase=effective_phase, total_chapters=target_chapters,
-                ending_contract=ending_contract,
+                chapter_focus=command.chapter_focus, hook_preference=command.hook_preference,
+                word_budget=command.word_budget,
+                ending_contract=ending_contract, creative_brief=_creative_brief(novel),
                 selected_foreshadowing_ids=command.selected_foreshadowing_ids,
                 used_titles=used_titles, discussion_excerpt=discussion_excerpt,
             )

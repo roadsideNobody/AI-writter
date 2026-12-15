@@ -40,8 +40,11 @@ def split_into_chunks(
     return chunks
 
 
-def _editorial_checks() -> str:
-    return render_prompt("reflection/editorial_checks.txt")
+def build_editorial_checks(novel_type: str) -> str:
+    checks = ""
+    if novel_type == "romance":
+        checks = render_prompt("reflection/romance_checks.txt", include_active_rules=False)
+    return render_prompt("reflection/editorial_checks.txt", genre_checks=checks)
 
 
 def build_score_contract() -> str:
@@ -81,7 +84,7 @@ def build_chunk_reflection_prompt(
         total_chunks=total_chunks,
         chunk_start=chunk_start,
         chunk_end=chunk_end,
-        editorial_checks=_editorial_checks(),
+        editorial_checks=build_editorial_checks(novel_type),
         chunk_text=chunk_text,
         chapter_outline=_json(chapter_outline),
         main_characters=_json(main_characters),
@@ -124,7 +127,7 @@ def build_aggregation_prompt(
     return render_prompt(
         "reflection/aggregation.txt",
         chunks_summary=_format_chunk_results(chunk_results),
-        editorial_checks=_editorial_checks(),
+        editorial_checks=build_editorial_checks(novel_type),
         chapter_content=chapter_content if chapter_outline.get("goal_contract") else compact_text(chapter_content, 9000, tail_ratio=0.45),
         chapter_outline=_json(chapter_outline),
         main_characters=_json(main_characters),
@@ -151,7 +154,7 @@ def build_reflection_prompt(
     """生成有评分锚点和原文证据约束的整章审核提示词。"""
     return render_prompt(
         "reflection/full.txt",
-        editorial_checks=_editorial_checks(),
+        editorial_checks=build_editorial_checks(novel_type),
         chapter_content=chapter_content if chapter_outline.get("goal_contract") else compact_text(chapter_content, 9000, tail_ratio=0.45),
         chapter_outline=_json(chapter_outline),
         main_characters=_json(main_characters),

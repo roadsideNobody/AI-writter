@@ -1,20 +1,22 @@
 import { App, ConfigProvider } from 'antd'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import ConversationWorkbench from './ConversationWorkbench'
+import { analyzeLocalReadability } from './readability'
 
 const { api, novelApi, tenantApi } = vi.hoisted(() => ({
   api: {
+    getStyleProfile: vi.fn(), updateStyleProfile: vi.fn(),
     overview: vi.fn(), createConversation: vi.fn(), conversation: vi.fn(), renameConversation: vi.fn(),
     createMessage: vi.fn(), job: vi.fn(), stopJob: vi.fn(), retryJob: vi.fn(), streamJob: vi.fn(),
     createAsset: vi.fn(), updateAsset: vi.fn(), assetVersions: vi.fn(), copyAsset: vi.fn(),
     reviewAsset: vi.fn(), adoptAsset: vi.fn(), patchAssetSpan: vi.fn(), storyLedger: vi.fn(),
     updateStoryPhase: vi.fn(), updateForeshadowing: vi.fn(), beatsStatus: vi.fn(), planNextChapterBeats: vi.fn(), search: vi.fn(), reindex: vi.fn(),
   },
-  novelApi: { list: vi.fn(), chapter: vi.fn(), updateChapter: vi.fn(), exportManuscript: vi.fn() },
+  novelApi: { genreTaxonomy: vi.fn(), list: vi.fn(), chapter: vi.fn(), updateChapter: vi.fn(), exportManuscript: vi.fn() },
   tenantApi: { getLlmConfig: vi.fn(), saveLlmConfig: vi.fn(), testLlmConfig: vi.fn(), llmUsage: vi.fn() },
 }))
 
@@ -132,7 +134,7 @@ describe('conversation workbench', () => {
     expect(await screen.findByText('本次关键词检索不可用，回复仍包含固定设定与明确引用。')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '查看审阅结果' }))
     expect(screen.getByText('92')).toBeInTheDocument()
-    expect(screen.getByText('站台空间关系可以更清楚')).toBeInTheDocument()
+    expect(within(screen.getByRole('dialog')).getByText('站台空间关系可以更清楚')).toBeInTheDocument()
   })
 
   it('requires a deliberate adoption choice before changing an official chapter', async () => {
@@ -366,7 +368,54 @@ describe('conversation workbench', () => {
     expect(await screen.findByText(/自动参考《故事起点》与.*讨论/)).toBeInTheDocument()
   })
 
-  it('runs the 3-step next-chapter beats wizard and sends compiled write prompt', async () => {
+  it('prefills romance characters and a ten-chapter relationship arc from the starter cards', async () => {
+    const data = overview()
+    api.overview.mockResolvedValue({ ...data, novel: { ...data.novel, novel_type: 'romance' }, chapters: [] })
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    mount()
+
+    fireEvent.click(await screen.findByText('立核心设定与人物卡'))
+    const composerText = () => screen.getByRole<HTMLTextAreaElement>('textbox', { name: '对话内容' }).value
+    expect(composerText()).toMatch(/男女主性格反差.*心动拉扯.*情绪爽点.*关系升温/)
+    expect(composerText()).not.toContain('配角的利益冲突')
+    fireEvent.click(screen.getByText('规划前十章大纲与钩子'))
+    expect(composerText()).toMatch(/前 10 章.*感情升温.*糖刀交替.*情绪钩子/)
+  })
+
+  it('shows romance beat labels and sends emotional payoff and clear timeline instructions', async () => {
+    const data = overview()
+    api.overview.mockResolvedValue({ ...data, novel: { ...data.novel, novel_type: 'romance' } })
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.planNextChapterBeats.mockResolvedValue({
+      chapter_number: 2, title: '第二把伞', chapter_goal: '试着靠近', due_foreshadowing: [],
+      beats: [{
+        location: '车站', characters: '周舟、余安', opponent_move: '把伞偏向她',
+        protagonist_action: '悄悄挪近', dialogue_focus: '还顺路吗', outcome: '重新并肩',
+      }],
+      exit_hook: '明天还等我吗？',
+    })
+    api.createMessage.mockResolvedValue({ ...completedJob, intent: 'write', status: 'queued' })
+    api.streamJob.mockResolvedValue({ ...completedJob, intent: 'write', content: '雨停了。' })
+    mount()
+
+    fireEvent.click(await screen.findByRole('button', { name: /写下一章/ }))
+    expect(screen.getByLabelText('本章核心想法')).toHaveAttribute('placeholder', expect.stringContaining('情感节点'))
+    fireEvent.click(screen.getByRole('button', { name: /生成第 2 章场景节拍卡/ }))
+    expect(await screen.findByLabelText('对方举动 / 情感触发')).toHaveValue('把伞偏向她')
+    expect(screen.getByLabelText('主角反应与心防')).toHaveValue('悄悄挪近')
+    expect(screen.getByLabelText('对白与潜台词')).toHaveValue('还顺路吗')
+    fireEvent.change(screen.getByLabelText('关系 / 情绪变化'), { target: { value: '她主动牵了他的手' } })
+    expect(screen.getByLabelText('章尾情绪余韵钩子')).toHaveValue('明天还等我吗？')
+    fireEvent.click(screen.getByRole('button', { name: /确认节拍并生成正文/ }))
+    await waitFor(() => expect(api.createMessage).toHaveBeenCalled())
+    const request = api.createMessage.mock.calls[0][2]
+    expect(request.intent).toBe('write')
+    expect(request.text).toContain('她主动牵了他的手')
+    expect(request.text).toMatch(/情绪兑现的余韵.*时间线切换.*一两句/)
+    expect(request.text).not.toMatch(/切在动态悬崖边|对手主动出招/)
+  })
+
+  it('keeps suspense starter, beat labels and cliffhanger in the 3-step wizard', async () => {
     api.overview.mockResolvedValue(overview())
     api.conversation.mockResolvedValue({ conversation, messages: [] })
     api.planNextChapterBeats.mockResolvedValue({
@@ -384,11 +433,15 @@ describe('conversation workbench', () => {
 
     mount()
 
-    fireEvent.click(await screen.findByRole('button', { name: /写下一章/ }))
+    expect(await screen.findByText(/对手施压点/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /写下一章/ }))
     await userEvent.type(screen.getByRole('textbox', { name: '本章核心想法' }), '雨衣人进门对峙')
     fireEvent.click(screen.getByRole('button', { name: /生成第 2 章场景节拍卡/ }))
     expect(await screen.findByDisplayValue('推门进来的雨衣人')).toBeInTheDocument()
     expect(api.planNextChapterBeats).toHaveBeenCalledWith('novel-1', expect.objectContaining({ conversation_id: conversation.id }))
+    expect(screen.getByLabelText('对手出招')).toHaveValue('亮出假凭证索要手机')
+    expect(screen.getByLabelText('局面变化')).toHaveValue('对方露馅强抢')
+    expect(screen.getByLabelText('章尾断章钩子')).toBeInTheDocument()
     expect(screen.getByText(/便签缺页/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /确认节拍并生成正文/ }))
 
@@ -400,6 +453,7 @@ describe('conversation workbench', () => {
       }),
       expect.any(String),
     ))
+    expect(api.createMessage.mock.calls[0][2].text).toContain('切在动态悬崖边')
   })
 
   it('compares historical asset version side-by-side and restores it as a new version', async () => {
@@ -695,5 +749,104 @@ describe('conversation workbench', () => {
       expected_version: 1, acceptance: 'unreviewed',
       target_chapter_id: 'chapter-1', expected_chapter_version: 3,
     }))
+  })
+})
+
+
+describe('writing preferences and editorial feedback', () => {
+  it('loads style settings and saves edited rules with a pasted sample', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    novelApi.genreTaxonomy.mockResolvedValue([{ value: 'suspense', subgenres: [{ value: 'fair_play', label: '本格推理' }],
+      pace_options: [{ value: 'balanced', label: '起伏均衡' }] }])
+    api.getStyleProfile.mockResolvedValue({ subgenre: 'fair_play', narrative_pace: 'balanced', style_rules: [], style_sample: '' })
+    api.updateStyleProfile.mockResolvedValue({})
+    const user = userEvent.setup()
+    mount()
+    fireEvent.click(await screen.findByRole('button', { name: '文风与样章' }))
+    fireEvent.click(await screen.findByText('避免审讯式盘问'))
+    fireEvent.click(screen.getByText('添加忌口'))
+    fireEvent.change(screen.getByLabelText('忌口 2'), { target: { value: '少用副词' } })
+    const sample = '雨又落下来。'.repeat(100)
+    await user.click(screen.getByLabelText('语感样章'))
+    await user.paste(sample)
+    fireEvent.click(screen.getByText('保存文风'))
+    await waitFor(() => expect(api.updateStyleProfile).toHaveBeenCalledWith('novel-1', {
+      subgenre: 'fair_play', narrative_pace: 'balanced', style_rules: ['避免审讯式盘问', '少用副词'], style_sample: sample,
+    }))
+  })
+
+  it('sets only the sample from selected prose', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [{
+      id: 'sample', role: 'assistant', content: '手里的伞偏了半寸。', status: 'completed', intent: 'write', sources: [], job_id: null,
+    }] })
+    api.updateStyleProfile.mockResolvedValue({})
+    mount()
+    const paragraph = await screen.findByText('手里的伞偏了半寸。')
+    const range = document.createRange()
+    range.selectNodeContents(paragraph)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+    fireEvent.mouseUp(paragraph)
+    fireEvent.click(screen.getByText('设为语感样章'))
+    expect(api.updateStyleProfile).toHaveBeenCalledWith('novel-1', { style_sample: '手里的伞偏了半寸。' })
+    expect(await screen.findByText('已设为本作语感样章')).toBeInTheDocument()
+  })
+
+  it('keeps pacing collapsed and passes tuning from planning through drafting', async () => {
+    api.overview.mockResolvedValue(overview())
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    api.storyLedger.mockResolvedValue({ foreshadowing: [], characters: [], strand_hint: '本章可穿插人物羁绊。' })
+    api.planNextChapterBeats.mockResolvedValue({ chapter_number: 2, title: '归来', chapter_goal: '重逢',
+      beats: [{ location: '车站', characters: '甲、乙', opponent_move: '出现', protagonist_action: '等候',
+        dialogue_focus: '道歉', outcome: '并肩' }], exit_hook: '要上车吗？', due_foreshadowing: [] })
+    api.createMessage.mockResolvedValue({ ...completedJob, intent: 'write', status: 'queued' })
+    api.streamJob.mockResolvedValue({ ...completedJob, intent: 'write' })
+    mount()
+    fireEvent.click(await screen.findByRole('button', { name: /写下一章/ }))
+    expect(await screen.findByText('本章可穿插人物羁绊。')).toBeInTheDocument()
+    const toggle = screen.getByText('节奏与篇幅微调')
+    expect(toggle.closest('details')).not.toHaveAttribute('open')
+    fireEvent.click(toggle)
+    for (const choice of ['感情互动', '关键抉择', '展开 4000–5000 字']) fireEvent.click(screen.getByText(choice))
+    fireEvent.click(screen.getByRole('button', { name: /生成第 2 章场景节拍卡/ }))
+    await waitFor(() => expect(api.planNextChapterBeats).toHaveBeenCalledWith('novel-1', expect.objectContaining({
+      chapter_focus: 'fire', hook_preference: 'choice', word_budget: 'rich',
+    })))
+    fireEvent.click(await screen.findByRole('button', { name: /确认节拍并生成正文/ }))
+    await waitFor(() => expect(api.createMessage).toHaveBeenCalled())
+    expect(api.createMessage.mock.calls[0][2].text).toMatch(/4000–5000.*感情互动[\s\S]*关键抉择/)
+  })
+
+  it('shows blocking issues first with a dimension and a verified quotation', async () => {
+    const issues = [
+      { type: 'character', priority_action: 'must_fix', evidence_valid: false, evidence: '没在文中', description: '动机不明' },
+      { dimension: 'clarity', priority_action: 'must_fix', evidence_valid: true, evidence: '旧车站', description: '来意不明' },
+    ]
+    const review = { ...chapterAsset.review, gate: { decision: 'patch', score: 0.75 }, issues }
+    api.overview.mockResolvedValue({ ...overview(), assets: [{ ...chapterAsset, review }] })
+    api.conversation.mockResolvedValue({ conversation, messages: [] })
+    mount()
+    expect(await screen.findByText('阻断 1 项 · 2 个问题')).toBeInTheDocument()
+    expect(screen.getByText('反谜语人')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '查看审阅结果' }))
+    const drawer = within(screen.getByRole('dialog'))
+    expect(drawer.getByText('阻断 1 项 · 2 个问题')).toBeInTheDocument()
+    expect(drawer.getAllByRole('article')[0]).toHaveTextContent('原文：“旧车站”')
+    expect(drawer.getByText('人物一致')).toBeInTheDocument()
+  })
+
+  it('uses density thresholds and checks both extremes of mobile paragraph length', () => {
+    const warnings = (text: string) => analyzeLocalReadability(text).warnings.join('')
+    expect(warnings('她轻轻推门，缓缓走进屋。')).toBe('')
+    expect(warnings('风'.repeat(220))).toBe('')
+    expect(warnings('风'.repeat(221))).toContain('砖头段')
+    expect(warnings('雨停。\n'.repeat(5))).toBe('')
+    expect(warnings('雨停。\n'.repeat(6))).toContain('电报')
+    expect(warnings('“谁？”\n'.repeat(6))).toBe('')
+    expect(warnings('默默'.repeat(6) + '风'.repeat(988))).toContain('万能副词')
+    expect(warnings('他说道：“走。”'.repeat(3) + '“等。”'.repeat(3))).toContain('对话标签')
   })
 })

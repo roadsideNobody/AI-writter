@@ -2,24 +2,77 @@ import type { ReadabilityMetrics } from '@/types/workbench'
 
 const AI_CLICHES = [
   '眼中闪过一丝',
-  '嘴角勾起',
+  '嘴角勾起一抹弧度',
   '空气仿佛凝固',
   '深吸一口气',
   '心中暗道',
   '不由得',
   '真正的考验才刚刚开始',
-  '命运的齿轮',
+  '命运的齿轮开始转动',
   '眸色一沉',
   '指尖微微泛白',
   '呼吸一滞',
   '一丝不易察觉',
   '仿佛时间在这一刻静止',
+  '瞳孔微缩',
+  '嘴角微微上扬',
+  '眉头微蹙',
+  '神色一凝',
+  '心头一跳',
+  '心中一凛',
+  '由此可见',
+  '总而言之',
+  '某种程度上',
+  '归根结底',
+  '眼底闪过一抹',
+  '眸中闪过一丝',
+  '心中掀起惊涛骇浪',
+  '时间仿佛凝固',
+  '空气中弥漫着一股',
+  '不容置疑的语气',
+  '一股莫名的情绪',
+  '心中升起一股',
+  '说时迟那时快',
+  '这一切才刚刚开始',
+  '殊不知此刻',
+  '毫无疑问的是',
 ]
 
 const DIALOGUE_REGEX = /“[^”\n]+”|「[^」\n]+」|"[^"\n]+"/g
 
+const TAG = '(?:说道|淡淡道|冷冷道|沉声道|轻声道|开口道|问道)'
+const BEFORE = new RegExp(`${TAG}[：:，,]?\\s*$`)
+const AFTER = new RegExp(`^\\s*[\\u4e00-\\u9fff]{0,6}${TAG}(?=[。！？.!?]|$)`)
+
+function rhythmWarnings(content: string, words: number, dialogues: RegExpExecArray[]) {
+  const warnings: string[] = []
+  const adverbs = content.match(/缓缓|淡淡|微微|轻轻|静静|默默|暗暗/g)?.length ?? 0
+  if (words >= 500 && adverbs * 1000 > 5 * words) {
+    warnings.push('万能副词过密，删去多余修饰，用具体动作表现轻重快慢。')
+  }
+  const tagged = dialogues.filter((m) => {
+    const end = m.index + m[0].length
+    return BEFORE.test(content.slice(Math.max(0, m.index - 12), m.index)) || AFTER.test(content.slice(end, end + 14))
+  })
+  if (dialogues.length >= 6 && tagged.length * 100 > 45 * dialogues.length) {
+    warnings.push('对话标签过密，建议用前置动作引出对白。')
+  }
+  let streak = 0, longest = 0, largest = 0
+  for (const line of content.split(/\r\n?|\n/)) {
+    const paragraph = line.replace(/\s+/g, '')
+    if (!paragraph) continue
+    const size = paragraph.search(DIALOGUE_REGEX) >= 0 ? 0 : Array.from(paragraph).length
+    largest = Math.max(largest, size)
+    streak = size > 0 && size < 18 ? streak + 1 : 0
+    longest = Math.max(longest, streak)
+  }
+  if (largest > 220) warnings.push('存在超过 220 字的纯叙述砖头段，建议按动作或视角变化拆段。')
+  if (longest >= 6) warnings.push('连续短段形成电报换行体，建议合并相连的叙述，保留有意停顿。')
+  return warnings
+}
+
 export function analyzeLocalReadability(content: string): ReadabilityMetrics {
-  const wordCount = content.replace(/\s+/g, '').length
+  const wordCount = Array.from(content.replace(/\s+/g, '')).length
   const matches = Array.from(content.matchAll(DIALOGUE_REGEX))
   let dialogueChars = 0
   let firstOffset = -1
@@ -43,11 +96,12 @@ export function analyzeLocalReadability(content: string): ReadabilityMetrics {
   }
 
   const dialogueRatio = wordCount > 0 ? Math.min(100, Math.round((dialogueChars * 1000) / wordCount) / 10) : 0
-  const clicheHits = AI_CLICHES.map((phrase) => ({
+  const hits = AI_CLICHES.map((phrase) => ({
     phrase,
     count: content.split(phrase).length - 1,
   })).filter((item) => item.count > 0)
-  const clicheTotal = clicheHits.reduce((sum, item) => sum + item.count, 0)
+  const total = hits.reduce((sum, item) => sum + item.count, 0)
+  const clicheHits = total >= 3 && total * 1000 > 2 * wordCount ? hits : []
 
   const warnings: string[] = []
   if (wordCount >= 500 && matches.length === 0) {
@@ -70,7 +124,7 @@ export function analyzeLocalReadability(content: string): ReadabilityMetrics {
     first_dialogue_offset: firstOffset,
     longest_dialogue_gap: longestGap,
     cliche_hits: clicheHits,
-    cliche_total: clicheTotal,
-    warnings,
+    cliche_total: clicheHits.length ? total : 0,
+    warnings: [...warnings, ...rhythmWarnings(content, wordCount, matches)],
   }
 }

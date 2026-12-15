@@ -91,7 +91,8 @@ async def test_genre_taxonomy_endpoint_returns_authoritative_profiles(async_clie
 
     assert response.status_code == 200
     taxonomy = response.json()
-    assert len(taxonomy) == 10
+    assert len(taxonomy) == 12
+    assert {"mystery_rules", "game_esports"} <= {item["value"] for item in taxonomy}
     horror = next(item for item in taxonomy if item["value"] == "horror")
     assert horror["label"] == "惊悚"
     assert taxonomy[0]["subgenres"][0]["value"]

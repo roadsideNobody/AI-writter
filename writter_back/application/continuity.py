@@ -164,6 +164,17 @@ def build_budgeted_context(memory_context: str, max_chars: int = 3200) -> str:
     return "\n\n".join(parts)
 
 
+def editorial_context(context: str) -> str:
+    """Relabel memory headings without modifying narrative text or compacting facts again."""
+    headings = {
+        "S层故事状态": "此刻现场与人物状态", "P层滚动规划": "接下来几章的安排",
+        "M层近期章节": "近期剧情摘要", "L层历史章节摘录": "前文关键线索",
+    }
+    for name, label in headings.items():
+        context = re.sub(rf"(?m)^<{name}>(?=\s|$)", f"【{label}】", context)
+    return context
+
+
 def extract_story_state(memory_context: str) -> str:
     """Return the latest structured S-layer state, if one exists."""
     return split_memory_sections(memory_context).get("S层故事状态", "")

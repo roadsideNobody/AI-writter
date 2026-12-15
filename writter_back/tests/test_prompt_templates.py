@@ -139,7 +139,7 @@ def test_prompt_python_modules_do_not_embed_long_prompt_literals() -> None:
 
 def test_genre_taxonomy_covers_existing_types_and_defaults() -> None:
     taxonomy = get_genre_taxonomy()
-    assert len(taxonomy) == 10
+    assert len(taxonomy) == 12
     horror = next(item for item in taxonomy if item["value"] == "horror")
     assert horror["label"] == "惊悚"
     assert all(item["subgenres"] for item in taxonomy)

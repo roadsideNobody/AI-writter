@@ -15,6 +15,9 @@ class NovelType(str, Enum):
     HORROR = "horror"              # 恐怖
     COMEDY = "comedy"               # 喜剧
     
+    MYSTERY_RULES = "mystery_rules"
+    GAME_ESPORTS = "game_esports"
+
     @classmethod
     def get_display_name(cls, value: str) -> str:
         """获取显示名称"""
@@ -28,6 +31,8 @@ class NovelType(str, Enum):
             cls.URBAN.value: "都市",
             cls.HISTORY.value: "历史",
             cls.HORROR.value: "惊悚",
+            cls.MYSTERY_RULES.value: "无限流/怪谈",
+            cls.GAME_ESPORTS.value: "游戏/电竞",
             cls.COMEDY.value: "喜剧",
         }
         return display_names.get(value, value)

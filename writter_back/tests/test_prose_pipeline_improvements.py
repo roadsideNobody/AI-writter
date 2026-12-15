@@ -625,3 +625,206 @@ async def test_workbench_replacement_clears_pending_beats_and_preserves_progress
     await replace_adopted_chapter(Mock(), str(uuid4()), str(uuid4()), novel, target, chapter, [target], prepared)
     assert novel.progress["pending_beats"] is None
     assert novel.progress["total_chapters"] == 8 and novel.progress["current_chapter"] == 1
+
+
+@pytest.mark.parametrize("genre", ["romance", "suspense", "fantasy"])
+def test_genre_prose_keeps_common_rules_and_isolates_evidence_tracking(genre) -> None:
+    from application.prompts.chapter_writer_prompts import build_chapter_system_prompt
+
+    prompt = build_chapter_system_prompt(genre)
+    assert all(rule in prompt for rule in ("反谜语人", "现实常识", "正常人性"))
+    assert ("两部手机、两份文件、两把钥匙" in prompt) == (genre == "suspense")
+    assert ("情绪价值" in prompt) == (genre == "romance")
+    if genre == "romance":
+        assert "情感拉扯" in prompt and "糖刀交替" in prompt
+    if genre == "fantasy":
+        assert "强情节" in prompt
+
+
+@pytest.mark.parametrize(("intent", "focus"), [
+    ("setting", "style_fingerprint"), ("outline", "全书结构"), ("discuss", "题材承诺"),
+    ("write", "正文要把题材策略"), ("continue", "正文要把题材策略"), ("rewrite", "正文要把题材策略"),
+    ("review", "审读时额外检查"),
+])
+def test_genre_workbench_uses_brief_and_intent_stage(intent, focus) -> None:
+    from application.workbench.service import _build_system_prompt
+
+    prompt = _build_system_prompt(intent, "romance", "", {"reader_promise": "重逢后重新学会信任"})
+    assert "主类型：言情（romance）" in prompt and "重逢后重新学会信任" in prompt
+    assert focus in prompt
+    if intent in ("setting", "outline"):
+        assert "核心情感爽点" in prompt and "关系升温" in prompt and "纯刑侦博弈" in prompt
+        assert "核心情感爽点" not in _build_system_prompt(intent, "suspense")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("genre,phase", [
+    ("romance", "expanding"), ("romance", "converging"), ("romance", "finale"),
+    ("suspense", "expanding"),
+])
+async def test_genre_beats_use_compatible_fields_without_conflicting_instructions(genre, phase) -> None:
+    from application.workbench.beats import generate_next_chapter_beats
+
+    llm = AsyncMock()
+    llm.structured_generate.return_value = {"beats": [{"opponent_move": "递来一把伞"}]}
+    plan = await generate_next_chapter_beats(
+        llm, novel_type=genre, title="雨", chapter_number=3, guidance="", settings_text="",
+        story_ledger={}, memory_context="", previous_tail="", story_phase=phase,
+        creative_brief={"tone": "带一点幽默"}, ending_contract={"resolution": "雨过天晴"},
+    )
+    prompt = llm.structured_generate.await_args.kwargs["prompt"]
+    assert "带一点幽默" in prompt and "本章契约" in prompt
+    assert "反谜语人" in prompt and "现实常识" in prompt
+    assert plan["beats"][0]["opponent_move"] == "递来一把伞"
+    if genre == "romance":
+        assert "严禁把男主硬写成审讯官或恶毒反派" in prompt and "情绪余韵钩子" in prompt
+        assert "对手或关键配角必须" not in prompt and "切在动态悬崖边" not in prompt
+        assert "对手/阻力主动采取" not in prompt and "主要对手" not in prompt
+    else:
+        assert "对手或关键配角必须" in prompt and "切在动态悬崖边" in prompt
+        assert "情绪余韵钩子" not in prompt
+    if phase == "finale":
+        assert "雨过天晴" in prompt and "大结局" in prompt
+
+
+@pytest.mark.parametrize("genre", ["romance", "suspense"])
+def test_genre_reflection_checks_readability_realism_and_romance_payoff(genre) -> None:
+    from application.prompts.reflection_prompts import build_reflection_prompt
+
+    prompt = build_reflection_prompt("她沉默了。", {}, [], "", 5, novel_type=genre)
+    assert "反谜语人" in prompt and "时间线" in prompt
+    assert "现实常识" in prompt and "无端审讯" in prompt and "must_fix" in prompt
+    assert ("感情催化剂" in prompt) == (genre == "romance")
+
+
+@pytest.mark.asyncio
+async def test_genre_snapshot_retains_creative_brief_for_workbench_jobs() -> None:
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from application.workbench.contracts import MessageInput
+
+    service, novel, *_ = _make_slow_beats_workbench()
+    brief = {"tone": "克制而温暖"}
+    novel.total_outline = SimpleNamespace(creative_brief=brief)
+    novel.novel_type = "romance"
+    service.repository.basis = AsyncMock(return_value={})
+    service.repository.search = AsyncMock(return_value=[])
+    service.repository.conversation = AsyncMock(return_value={"messages": []})
+    snapshot = await service.snapshot(
+        SimpleNamespace(tenant_id=uuid4()), novel.id, uuid4(), MessageInput(text="规划下一章", intent="outline"),
+    )
+    assert snapshot["creative_brief"] == brief
+
+
+def test_expanded_taxonomy_and_genre_recipes():
+    from application.prompts.genre_strategy import genre_strategy_block
+    from application.prompts.chapter_writer_prompts import build_chapter_system_prompt
+    from service.value_objects.genre_profile import get_genre_taxonomy
+
+    types = {row['value']: {s['value'] for s in row['subgenres']} for row in get_genre_taxonomy()}
+    assert len(types) == 12 and min(map(len, types.values())) >= 5
+    assert 'esports_pro' in types['game_esports'] and 'rules_horror' in types['mystery_rules']
+    assert {'modern_twist_romance', 'ancient_romance', 'republic_romance'} <= types['romance']
+    brief = {'genre_context': {'subgenre': 'modern_twist_romance'}}
+    assert '感情拉扯60%+规则悬念40%' in genre_strategy_block('romance', brief, 'chapter_writer')
+    for kind in ('mystery_rules', 'horror'):
+        assert '悬疑与推理：物证、信息与伏笔' in build_chapter_system_prompt(kind)
+
+
+@pytest.mark.asyncio
+async def test_workbench_style_profile_roundtrip_and_partial_sample_update():
+    from types import SimpleNamespace
+    from application.workbench.contracts import StyleProfileInput
+    from application.workbench.service import _build_system_prompt, legacy_sources
+    from application.workbench.style import merge_profile
+    from service.value_objects.outline import Outline
+
+    svc, novel, *_ = _make_slow_beats_workbench()
+    ctx = SimpleNamespace(tenant_id='tenant')
+
+    async def save(tenant, novel_id, patch):
+        outline = novel.total_outline
+        outline.creative_brief = merge_profile(outline.creative_brief, novel.novel_type, patch)
+        return outline.creative_brief
+
+    svc.repository.update_style_profile = save
+    novel.total_outline = Outline(creative_brief={'core_premise': '失踪案', 'genre_context': {'tone': '冷峻'}})
+    command = StyleProfileInput(style_rules=[' 短句 ', '', '短句', '长' * 104, *map(str, range(12))],
+                                style_sample='雨' * 1300, subgenre='fair_play', narrative_pace='slow_burn')
+    saved = await svc.update_style_profile(ctx, novel.id, command)
+    assert saved == await svc.get_style_profile(ctx, novel.id)
+    assert saved['style_rules'] == ['短句', '长' * 100, *map(str, range(8))]
+    assert saved['style_sample'] == '雨' * 1200
+    updated = await svc.update_style_profile(ctx, novel.id, StyleProfileInput(style_sample='雨打在窗沿。'))
+    assert updated['style_rules'] == saved['style_rules'] and updated['subgenre'] == 'fair_play'
+    brief = novel.total_outline.creative_brief
+    assert brief['core_premise'] == '失踪案' and brief['genre_context']['tone'] == '冷峻'
+    assert '雨打在窗沿' not in str(legacy_sources(novel))
+    for intent in ('write', 'continue', 'rewrite'):
+        prompt = _build_system_prompt(intent, 'suspense', creative_brief=brief)
+        assert '短句' in prompt and '雨打在窗沿' in prompt and '严禁照搬' in prompt
+
+
+def test_readability_density_and_paragraph_boundaries():
+    from application.prose_polish import analyze_prose_readability
+
+    def warnings(text):
+        return ''.join(analyze_prose_readability(text)['warnings'])
+
+    assert not warnings('她轻轻推门，缓缓走了进来。')
+    assert '万能副词' not in warnings('轻轻' * 5 + '风' * 990)
+    assert '万能副词' in warnings('缓缓' * 6 + '风' * 988)
+    assert '对话标签' not in warnings('他说道：“走。”' * 5)
+    assert '对话标签' in warnings('他说道：“走。”' * 3 + '“等。”' * 3)
+    assert '砖头段' in warnings('风' * 221) and not warnings('风' * 220)
+    assert '电报' in warnings('风响。\n' * 6) and not warnings('风响。\n' * 5)
+    assert not warnings('风响。\n' * 4 + '“走。”\n' + '风响。\n' * 4)
+
+
+def test_strand_balance_requires_consecutive_chapters():
+    from application.narrative_guards import strand_balance_hint
+
+    def hint(genre, strands):
+        return strand_balance_hint({'strand_history': [
+            {'chapter': i, 'strand': s} for i, s in enumerate(strands, 1)
+        ]}, genre)
+
+    assert '连续 2 章' in hint('romance', ['fire', 'quest', 'constellation'])
+    assert '连续 5 章' in hint('urban', ['quest'] * 5)
+    assert not hint('urban', ['quest'] * 4 + ['fire', 'quest'])
+    assert not hint('romance', ['quest', 'fire']) and not strand_balance_hint({}, 'urban')
+
+
+@pytest.mark.asyncio
+async def test_beats_tuning_style_and_strand_are_in_single_call():
+    from application.workbench.beats import generate_next_chapter_beats
+
+    llm = AsyncMock()
+    llm.structured_generate.return_value = {'beats': [{'location': '天台'}]}
+    await generate_next_chapter_beats(
+        llm, novel_type='romance', title='回声', chapter_number=3, guidance='', settings_text='',
+        story_ledger={'strand_hint': '可写一段牵挂'}, memory_context='', previous_tail='',
+        creative_brief={'style_sample': '云在动。'}, chapter_focus='fire', hook_preference='choice', word_budget='rich',
+    )
+    llm.structured_generate.assert_awaited_once()
+    text = llm.structured_generate.call_args.kwargs['prompt']
+    assert all(s in text for s in ('感情', '抉择', '4000–5000', '云在动。', '严禁照搬', '可写一段牵挂'))
+
+
+
+def test_workbench_editorial_context_and_strand_retention():
+    import json
+    from application.narrative_guards import record_chapter_strand, strand_balance_hint
+    from application.workbench.service import _assemble_snapshot_context, _build_job_prompt
+
+    state = {"timeline": {"current_time": "23:47"}, "characters": [{"name": "甲", "inventory": ["13元", "车票"]}]}
+    memory = f"<S层故事状态>\n{json.dumps(state)}\n<M层近期章节>\n第7班车\n<L层历史章节摘录>\n等了9分钟"
+    context = _assemble_snapshot_context([], [], [], memory, 10)
+    assert all(term in context for term in ("此刻现场与人物状态", "23:47", "13元", "车票", "近期剧情摘要", "前文关键线索"))
+    prompt = _build_job_prompt({"context": context, "previous_tail_anchor": "最后一班车，23:49。"}, "续写")
+    assert "<S层" not in prompt and prompt.endswith("最后一班车，23:49。\n\n【本次作者要求】\n续写")
+    previous = {"strand_history": [{"chapter": n, "strand": "quest"} for n in range(1, 11)]}
+    current = {"chapter_strand": "fire", "strand_history": [{"chapter": 5, "strand": "fire"}]}
+    record_chapter_strand(json.dumps(previous), current, 11)
+    assert current["strand_history"] == previous["strand_history"][1:] + [{"chapter": 11, "strand": "fire"}]
+    assert not strand_balance_hint({**previous, "updated_through_chapter": 11}, "urban")

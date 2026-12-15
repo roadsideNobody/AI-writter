@@ -20,6 +20,7 @@ from application.workbench.contracts import (
     NextChapterBeatsInput,
     SpanPatchInput,
     StoryPhaseInput,
+    StyleProfileInput,
     WorkbenchConflict,
 )
 from application.workbench.service import _novel_phase_meta, legacy_sources
@@ -197,6 +198,18 @@ async def adopt(novel_id: UUID, asset_id: UUID, command: AdoptInput, request: Re
     from application.checkpoint_reconciliation import reconcile_pending_checkpoint
     result["checkpoint_status"] = await reconcile_pending_checkpoint(service.novels, service.orchestrator, context, str(novel_id))
     return result
+
+
+@router.get("/style-profile")
+async def get_style_profile(novel_id: UUID, context=Depends(get_tenant_context), service=Depends(get_workbench)):
+    return await invoke(service.get_style_profile(context, str(novel_id)))
+
+
+@router.put("/style-profile")
+async def update_style_profile(
+    novel_id: UUID, command: StyleProfileInput, context=Depends(get_tenant_context), service=Depends(get_workbench),
+):
+    return await invoke(service.update_style_profile(context, str(novel_id), command))
 
 
 @router.get("/story-ledger")

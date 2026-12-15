@@ -71,7 +71,28 @@ class SpanPatchInput(Contract):
     instruction: str = Field(default="", max_length=2000)
 
 
+class StyleProfileInput(Contract):
+    style_rules: list[str] = Field(default_factory=list)
+    style_sample: str = ""
+    subgenre: str = Field(default="", max_length=80)
+    narrative_pace: str = Field(default="balanced", max_length=80)
+
+    @field_validator("style_rules")
+    @classmethod
+    def normalize_rules(cls, values: list[str]) -> list[str]:
+        clean = (line.strip()[:100].rstrip() for line in values)
+        return list(dict.fromkeys(line for line in clean if line))[:10]
+
+    @field_validator("style_sample")
+    @classmethod
+    def normalize_sample(cls, value: str) -> str:
+        return value.strip()[:1200].rstrip()
+
+
 class NextChapterBeatsInput(Contract):
+    chapter_focus: Literal["auto", "quest", "fire", "transition"] = "auto"
+    hook_preference: Literal["auto", "emotion", "desire", "choice", "crisis"] = "auto"
+    word_budget: Literal["crisp", "rich"] = "crisp"
     conversation_id: UUID | None = None
     guidance: str = Field(default="", max_length=2000)
     reference_ids: list[UUID] = Field(default_factory=list, max_length=20)

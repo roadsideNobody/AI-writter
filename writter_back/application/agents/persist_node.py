@@ -239,6 +239,8 @@ async def _generate_story_state(
         {"status": "started", "message": "正在更新故事状态", "stage": "story_state"},
         "story_state",
     )
+    from application.narrative_guards import record_chapter_strand
+
     prompt = build_story_state_prompt(
         index, chapter["title"], chapter["content"], previous_state=previous,
         chapter_outline=chapter["outline"],
@@ -251,6 +253,7 @@ async def _generate_story_state(
             generated["recent_narrative_patterns"] = _recent_patterns(
                 previous, generated, chapter["outline"], index,
             )
+            record_chapter_strand(previous, generated, index + 1)
             generated["updated_through_chapter"] = index + 1
             return generated
     raise RuntimeError("章节保存失败：累计故事状态生成结果无效")

@@ -15,6 +15,7 @@ import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
   MoonOutlined,
+  HighlightOutlined,
   RedoOutlined,
   SaveOutlined,
   SendOutlined,
@@ -50,6 +51,7 @@ import { useAuthStore } from '@/stores/authStore'
 import type { ChapterSummary } from '@/types/novel'
 import type {
   NextChapterBeatsResponse,
+  PacingTuning,
   StoryPhase,
   WorkbenchAsset,
   WorkbenchIntent,
@@ -61,6 +63,7 @@ import type {
 import { AssetWorkspace, type AssetDraft } from './AssetWorkspace'
 import { ChapterNavigationSidebar } from './ChapterNavigationSidebar'
 import { ChapterReaderPanel } from './ChapterReaderPanel'
+import { StyleProfileDrawer } from './StyleProfileDrawer'
 import { ChapterWizardDrawer } from './ChapterWizardDrawer'
 import { DraftCanvasPanel } from './DraftCanvasDrawer'
 import './workbench.css'
@@ -217,7 +220,7 @@ interface ComposerPreset {
   targetChapterId?: string
 }
 
-function MessageCard({ message, job, chapters, nextChapterNumber, publishingId, onSave, onPublishChapter, onQuote }: {
+function MessageCard({ message, job, chapters, nextChapterNumber, publishingId, onSave, onPublishChapter, onQuote, onSample }: {
   message: WorkbenchMessage
   job?: WorkbenchJob
   chapters: ChapterSummary[]
@@ -226,6 +229,7 @@ function MessageCard({ message, job, chapters, nextChapterNumber, publishingId, 
   onSave: (draft: AssetDraft) => void
   onPublishChapter: (messageId: string, content: string, targetChapter?: ChapterSummary) => Promise<void>
   onQuote: (quote: string) => void
+  onSample: (text: string) => Promise<void>
 }) {
   const bodyRef = useRef<HTMLDivElement>(null)
   const [selected, setSelected] = useState('')
@@ -255,6 +259,7 @@ function MessageCard({ message, job, chapters, nextChapterNumber, publishingId, 
       <div className="selection-bubble" role="toolbar" aria-label="划词快捷操作">
         <span>已选 {selected.length} 字</span>
         <Button size="small" type="link" onClick={() => { onQuote(selected); setSelected('') }}>引用追问</Button>
+        <Button size="small" type="link" onClick={() => { void onSample(selected); setSelected('') }}>设为语感样章</Button>
         <Button size="small" type="link" onClick={() => onSave({ content: selected, sourceMessageId: message.id, title: '设定摘录' })}>存为摘录</Button>
       </div>
     )}
@@ -291,12 +296,31 @@ function MessageCard({ message, job, chapters, nextChapterNumber, publishingId, 
   </article>
 }
 
-function EmptyConversationStarters({ nextChapterNumber, hasChapters, onPrefill, onOpenWizard }: {
+function starterCopy(novelType?: string) {
+  if (novelType === 'romance') {
+    return {
+      settingHint: '梳理男女主性格反差、情感宿命与心动拉扯点，明确核心情绪爽点与关系升温线',
+      setting: '请帮我梳理男女主性格反差、情感宿命与心动拉扯点，明确核心情绪爽点与关系升温线，输出可直接保存的设定卡片。',
+      outlineHint: '规划前 10 章感情升温节奏、糖刀交替与每章情绪钩子',
+      outline: '请帮我规划前 10 章的感情升温节奏，安排糖刀交替，写明每章的关系变化与情绪钩子。',
+    }
+  }
+  return {
+    settingHint: '明确主角欲望、对手施压点与世界规则',
+    setting: '请帮我梳理本作的核心卖点、主角反差与3位关键配角的利益冲突，输出可直接保存的设定卡片。',
+    outlineHint: '先定黄金三章和首卷爽点节拍',
+    outline: '请帮我规划前 10 章的剧情推进节奏表，每章包含核心冲突、爽点/反差和章尾断章钩子。',
+  }
+}
+
+function EmptyConversationStarters({ novelType, nextChapterNumber, hasChapters, onPrefill, onOpenWizard }: {
+  novelType?: string
   nextChapterNumber: number
   hasChapters: boolean
   onPrefill: (intent: WorkbenchIntent, text: string) => void
   onOpenWizard: () => void
 }) {
+  const copy = starterCopy(novelType)
   return (
     <div className="empty-starters">
       <p className="empty-starters-lead">
@@ -313,20 +337,20 @@ function EmptyConversationStarters({ nextChapterNumber, hasChapters, onPrefill, 
         <button
           type="button"
           className="starter-card"
-          onClick={() => onPrefill('setting', '请帮我梳理本作的核心卖点、主角反差与3位关键配角的利益冲突，输出可直接保存的设定卡片。')}
+          onClick={() => onPrefill('setting', copy.setting)}
         >
           <BulbOutlined />
           <strong>立核心设定与人物卡</strong>
-          <span>明确主角欲望、对手施压点与世界规则</span>
+          <span>{copy.settingHint}</span>
         </button>
         <button
           type="button"
           className="starter-card"
-          onClick={() => onPrefill('outline', '请帮我规划前 10 章的剧情推进节奏表，每章包含核心冲突、爽点/反差和章尾断章钩子。')}
+          onClick={() => onPrefill('outline', copy.outline)}
         >
           <CompassOutlined />
           <strong>规划前十章大纲与钩子</strong>
-          <span>先定黄金三章和首卷爽点节拍</span>
+          <span>{copy.outlineHint}</span>
         </button>
       </div>
     </div>
@@ -481,6 +505,7 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
   const [assetDraft, setAssetDraft] = useState<AssetDraft>()
   const [composerPreset, setComposerPreset] = useState<ComposerPreset>()
+  const [styleOpen, setStyleOpen] = useState(false)
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardGuidance, setWizardGuidance] = useState('')
   const [beatsPlan, setBeatsPlan] = useState<NextChapterBeatsResponse>()
@@ -718,7 +743,18 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
     } catch { /* ignore */ }
   }, [beatsCacheKey])
 
-  const requestNextChapterBeats = async ({ guidance, selectedClueIds, phase }: {
+  const saveStyleSample = async (text: string) => {
+    try {
+      const chars = Array.from(text)
+      await workbenchApi.updateStyleProfile(novelId, { style_sample: chars.slice(0, 1200).join('') })
+      message.success(chars.length > 1200 ? '已取前 1200 字设为语感样章' : '已设为本作语感样章')
+    } catch {
+      message.error('样章保存失败，请重试')
+    }
+  }
+
+  const requestNextChapterBeats = async ({ guidance, selectedClueIds, phase, tuning }: {
+    tuning: PacingTuning
     guidance: string
     selectedClueIds: string[]
     phase: StoryPhase
@@ -732,10 +768,11 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
         guidance,
         conversation_id: activeConversationId,
         reference_ids: selectedAssetIds,
+        ...tuning,
         selected_foreshadowing_ids: selectedClueIds,
         story_phase: phase,
       })
-      updateBeatsPlan(value)
+      updateBeatsPlan({ ...tuning, ...value })
       if (!wizardOpenRef.current) {
         message.success(`第 ${value.chapter_number} 章场景节拍卡已就绪，点击「写第 ${value.chapter_number} 章」即可确认`)
       }
@@ -934,6 +971,9 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
                 ? '待确认节拍'
                 : '写下一章'}
           </Button>
+          <Tooltip title="设置本作写作忌口与语感样章">
+            <Button type="text" size="small" aria-label="文风与样章" icon={<HighlightOutlined />} onClick={() => setStyleOpen(true)} />
+          </Tooltip>
           <Tooltip title={focusMode ? '退出专注模式 (Ctrl+\\)' : '专注写作模式 (Ctrl+\\)'}>
             <Button
               size="small"
@@ -1026,14 +1066,15 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
                 : messages.length || pendingJobs.length ? <>
                   {messages.map((item) => <MessageCard key={item.id} message={item} job={jobsByMessage[item.id]}
                     chapters={overview.chapters} nextChapterNumber={nextChapterNumber} publishingId={publishingId}
-                    onSave={setAssetDraft} onPublishChapter={publishAsChapter} onQuote={quoteToComposer} />)}
+                    onSave={setAssetDraft} onPublishChapter={publishAsChapter} onQuote={quoteToComposer} onSample={saveStyleSample} />)}
                   {pendingJobs.map((job) => <MessageCard key={job.id} job={job} chapters={overview.chapters} nextChapterNumber={nextChapterNumber}
-                    publishingId={publishingId} onSave={setAssetDraft} onPublishChapter={publishAsChapter} onQuote={quoteToComposer} message={{
+                    publishingId={publishingId} onSave={setAssetDraft} onPublishChapter={publishAsChapter} onQuote={quoteToComposer} onSample={saveStyleSample} message={{
                       id: job.message_id, conversation_id: job.conversation_id, role: 'assistant', content: job.content,
                       status: job.status, intent: job.intent, sources: job.sources, job_id: job.id,
                       chapter_index: job.chapter_index, target_chapter_id: job.target_chapter_id, created_at: job.created_at,
                     }} />)}
                 </> : <EmptyConversationStarters
+                  novelType={overview.novel.novel_type}
                   nextChapterNumber={nextChapterNumber}
                   hasChapters={overview.chapters.length > 0}
                   onPrefill={prefillComposer}
@@ -1121,7 +1162,9 @@ function ConversationWorkbenchView({ novelId }: { novelId: string }) {
         )}
       </div>
 
-      <ChapterWizardDrawer
+      {styleOpen && <StyleProfileDrawer novelId={novelId} novelType={overview.novel.novel_type} onClose={() => setStyleOpen(false)} />}
+      <ChapterWizardDrawer key={nextChapterNumber}
+        novelType={overview.novel.novel_type}
         novelId={novelId}
         nextChapterNumber={nextChapterNumber}
         referenceIds={selectedAssetIds}

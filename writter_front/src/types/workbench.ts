@@ -179,7 +179,15 @@ export interface SpanPatchResponse {
   readability_after: ReadabilityMetrics
 }
 
+export interface StyleProfile {
+  subgenre: string
+  narrative_pace: string
+  style_rules: string[]
+  style_sample: string
+}
+
 export interface StoryLedgerResponse {
+  strand_hint?: string
   chapter_count: number
   target_chapters?: number
   story_phase?: StoryPhase
@@ -232,7 +240,13 @@ export interface ChapterBeatCard {
   outcome: string
 }
 
-export interface NextChapterBeatsRequest {
+export interface PacingTuning {
+  chapter_focus: 'auto' | 'quest' | 'fire' | 'transition'
+  hook_preference: 'auto' | 'emotion' | 'desire' | 'choice' | 'crisis'
+  word_budget: 'crisp' | 'rich'
+}
+
+export interface NextChapterBeatsRequest extends Partial<PacingTuning> {
   guidance: string
   conversation_id?: string
   reference_ids: string[]
@@ -240,7 +254,7 @@ export interface NextChapterBeatsRequest {
   story_phase?: StoryPhase
 }
 
-export interface NextChapterBeatsResponse {
+export interface NextChapterBeatsResponse extends Partial<PacingTuning> {
   chapter_number: number
   story_phase?: StoryPhase
   title: string

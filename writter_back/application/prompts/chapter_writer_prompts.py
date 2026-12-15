@@ -380,7 +380,11 @@ def build_chapter_system_prompt(novel_type: str) -> str:
     """章节写作的系统提示词"""
     system = render_prompt("chapter/system.txt", novel_type=novel_type)
     prose = render_prompt("chapter/prose_quality_v1.txt", include_active_rules=False)
-    return system + "\n\n" + prose
+    genre = "romance" if novel_type == "romance" else "default"
+    if novel_type in ("suspense", "horror", "mystery_rules"):
+        genre = "suspense"
+    style = render_prompt(f"chapter/prose_genre_{genre}_v1.txt", include_active_rules=False)
+    return "\n\n".join((system, prose, style))
 
 
 CHAPTER_WRITER_TEMPERATURE = 0.85

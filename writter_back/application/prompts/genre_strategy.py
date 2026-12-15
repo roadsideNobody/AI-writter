@@ -15,6 +15,19 @@ from service.value_objects.genre_profile import (
 )
 
 
+_RECIPES = {
+    "modern_twist_romance": "感情拉扯60%+规则悬念40%，规则必须为真心服务，把代价写成心疼与珍惜，别让解谜盖过感情。",
+    "sweet_romance": "压2扬8，用日常偏爱兑现甜意，误会不过夜。",
+    "slow_burn_romance": "压6扬4，克制中露出一次破例，别靠重复误会拖延。",
+    "second_chance": "压5扬5，用改变后的行动回应旧伤，别靠一句道歉复合。",
+    "urban_brainhole": "压3扬7，每章1–2次微兑现，能力落到现实收益，爽点不过度拖延。",
+    "rules_horror": "压7扬3，恐惧来自规则推演与代价，验证一条生路，别堆惊吓词。",
+    "infinite_flow": "压6扬4，通关收获影响下一次选择，别让副本换皮重演。",
+    "esports_pro": "压5扬5，用协作打出可复盘的逆转，别靠对手失智。",
+    "cautious_longevity": "压4扬6，兑现早年布局的回报，别把谨慎写成原地不动。",
+    "suspense_twist": "压6扬4，让旧证据获得新解释，别靠临时追加设定翻盘。",
+}
+
 _STAGE_FOCUS = {
     "creative_brief": "生成 reader_promise、trope_contract 与 style_fingerprint 时优先服从题材承诺。",
     "outline": "全书结构要让分卷冲突持续兑现题材快感，并避免通用换皮。",
@@ -66,7 +79,7 @@ def genre_strategy_block(
     profile = _profile(novel_type, ctx)
     subgenre = _option_label(profile.subgenres, ctx.get("subgenre", ""))
     reader = _option_label(profile.reader_experiences, ctx.get("reader_experience", ""))
-    pace = _option_label(PACE_OPTIONS, ctx.get("narrative_pace", "balanced"))
+    pace = _option_label(profile.pace_options or PACE_OPTIONS, ctx.get("narrative_pace", "balanced"))
     axes = profile.prompt_axes
     lines = [
             "【题材策略】",
@@ -82,6 +95,9 @@ def genre_strategy_block(
             f"审读检查：{axes.get('review_focus', '')}",
             f"禁用解法：{_avoid_text(axes.get('avoid_solutions'))}",
         ]
+    selected = ctx.get("subgenre")
+    if selected in _RECIPES and any(item.value == selected for item in profile.subgenres):
+        lines.append(f"流派配方（参考）：{_RECIPES[selected]}")
     if ctx.get("tone"):
         lines.append(f"作品语气与叙事距离：{ctx['tone']}")
     if ctx.get("style_fingerprint"):

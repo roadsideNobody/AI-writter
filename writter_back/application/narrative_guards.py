@@ -7,6 +7,7 @@ from collections import Counter
 from typing import Any
 
 from application.continuity import extract_story_state
+from application.prompts.template_loader import render_prompt
 
 
 def _parse_state(raw_or_memory: str) -> dict[str, Any]:
@@ -18,6 +19,52 @@ def _parse_state(raw_or_memory: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+STRANDS = ("quest", "fire", "constellation")
+
+
+def strand_history(state: dict) -> list[dict]:
+    values = state.get("strand_history") if isinstance(state, dict) else None
+    if not isinstance(values, list):
+        return []
+    records = {row["chapter"]: row["strand"] for row in values if isinstance(row, dict)
+               and type(row.get("chapter")) is int and row["chapter"] > 0 and row.get("strand") in STRANDS}
+    return [{"chapter": n, "strand": records[n]} for n in sorted(records)[-10:]]
+
+
+def record_chapter_strand(previous: str, generated: dict, chapter: int) -> None:
+    history = [item for item in strand_history(_parse_state(previous)) if item["chapter"] < chapter]
+    current = generated.get("chapter_strand")
+    if current not in STRANDS:
+        current = next((r["strand"] for r in strand_history(generated) if r["chapter"] == chapter), None)
+    if current in STRANDS:
+        generated["chapter_strand"] = current
+        history.append({"chapter": chapter, "strand": current})
+    else:
+        generated.pop("chapter_strand", None)
+    generated["strand_history"] = history[-10:]
+
+
+def strand_balance_hint(story_state: dict, novel_type: str) -> str:
+    history = strand_history(story_state)
+    if not history:
+        return ""
+    expected = story_state.get("updated_through_chapter") or history[-1]["chapter"]
+    romance = novel_type == "romance"
+    count = 0
+    for item in reversed(history):
+        if item["chapter"] != expected or item["strand"] == "fire":
+            break
+        if not romance and item["strand"] != "quest":
+            break
+        count += 1
+        expected -= 1
+    if romance and count >= 2:
+        return f"最近已连续 {count} 章偏重外部事件，本章可安排一段感情升温或贴近人心的互动。"
+    if not romance and count >= 5:
+        return f"最近已连续 {count} 章纯主线推进，本章可穿插人物羁绊或世界观余韵调剂节奏。"
+    return ""
 
 
 def _format_relationship_brief(raw_rels: Any) -> str:
@@ -132,12 +179,18 @@ def story_phase_guidance_block(
     chapter_number: int,
     total_chapters: int = 0,
     ending_contract: Any = None,
+    *, novel_type: str = "",
 ) -> str:
     """Return concrete pacing and ending-convergence rules for the active story phase."""
     phase = story_phase if story_phase in ("expanding", "converging", "finale") else "expanding"
     progress = f"第 {chapter_number} 章" + (f" / 计划共 {total_chapters} 章" if total_chapters > 0 else "")
     contract = _format_ending_contract(ending_contract)
     contract_line = f"\n- 全书结局契约：{contract}" if contract else ""
+    if novel_type == "romance":
+        return render_prompt(
+            f"chapter/romance_phase_{phase}_v1.txt", include_active_rules=False,
+            progress=progress, contract_line=contract_line,
+        ).strip()
     if phase == "converging":
         return (
             f"【当前阶段：收网期（{progress}）】\n"
@@ -154,7 +207,7 @@ def story_phase_guidance_block(
         )
     return (
         f"【当前阶段：连载推进期（{progress}）】\n"
-        "- 保持高密度人际冲突、主动施压与局面递进，章尾切在动态悬崖边保持追更欲望。"
+        "- 保持高密度人际冲突、主动施压与局面递进，未指定章尾偏好时，切在动态悬崖边保持追更欲望。"
     )
 
 
